@@ -1,29 +1,46 @@
-PyQt5>=5.15.0
-pyttsx3>=2.90
-openai-whisper
-faster-whisper
-torch
-torchaudio
-SpeechRecognition>=3.10.0
-pyaudio>=0.2.14
-python-dateutil>=2.8.2
-pandas>=2.0.0
-pywin32>=306; sys_platform == 'win32'
-sqlite3-binary>=0.1.0; sys_platform == 'linux'
-sounddevice
-numpy
-cryptography
-opencv-python
-pveagle
-python-dotenv
-thefuzz[speedup]
-dateparser
-word2number
-langchain-community
-langchain-ollama
-scikit-learn>=1.2.0
-pyautogui
-pygetwindow
-easyocr
-pytest-qt
+# MILO direct dependencies: Windows 10/11, Python 3.11 (64-bit).
+# Install from requirements.lock (exact versions of everything, with hashes):
+#   python -m pip install --require-hashes -r requirements.lock
+# After changing a version here, rebuild the lock. See INSTALLATION.md.
 
+# --- Required: MILO does not start without these ---
+# Do not use PyQt5 5.15.12: it crashes at startup depending on the install path length.
+PyQt5==5.15.11
+PyQt5-sip==12.17.0
+cryptography==51.0.1
+dateparser==1.5.1
+matplotlib==3.11.2
+numpy==2.4.6
+pandas==3.1.2
+python-dotenv==1.2.4
+pyttsx3==2.99
+scikit-learn==1.9.1
+SpeechRecognition==3.18.0
+
+# --- Voice (optional) ---
+PyAudio==0.2.14
+faster-whisper==1.2.1
+noisereduce==3.0.3
+rapidfuzz==3.14.7
+# CPU build. For an NVIDIA GPU see INSTALLATION.md.
+torch==2.16.0
+# pveagle 3.x changed the functions MILO calls and silently disables speaker checks.
+pveagle==2.0.1
+
+# --- Language understanding (optional, falls back to local rules) ---
+langchain-community==0.4.2
+langchain-ollama==1.2.0
+word2number==1.1
+
+# --- Desktop automation, OCR and webcam (optional) ---
+easyocr==1.7.2
+opencv-python-headless==5.1.0.95
+PyAutoGUI==0.9.54
+PyGetWindow==0.0.9
+pywinauto==0.6.9
+pywin32==312
+
+# --- Gmail (optional) ---
+google-api-python-client==2.204.1
+google-auth==2.63.7
+google-auth-oauthlib==1.6.0

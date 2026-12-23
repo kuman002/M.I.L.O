@@ -41,8 +41,8 @@ Field encryption costs a full decrypt per summary. Do not propose more encrypted
 Temporary folders and generated keys only. Test deletion of `.pin_hash`, a wrong key, and a corrupt ciphertext.
 
 ## Plugins
-- `/insecure-defaults:audit src`, then `fp-check:fp-check` for each High. `ecc:security-reviewer` as the second opinion.
-- `static-analysis:semgrep` needs the semgrep binary; `supply-chain-risk-auditor:supply-chain-risk-auditor` for dependencies.
+- `/insecure-defaults:audit src`, then the `ecc:security-reviewer` agent, asked to refute each High. Use `fp-check:fp-check` only if the session lists it.
+- Scanners and where they are installed: see "Tools" in `milo-regression-release`. `supply-chain-risk-auditor:supply-chain-risk-auditor` for dependencies.
 
 ## Output
 Per finding: ID, severity, confidence, `file:line`, attacker (a-e), evidence, impact, fix, migration for existing users, test. Mark claims that need hardware or an account as not verified.

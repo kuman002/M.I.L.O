@@ -1,5 +1,5 @@
 # Golden phrases
-"Actual" was observed at commit 1ce6700 by running the rule parser with `dateparser` stubbed to return None and scikit-learn absent. Update it when behaviour is fixed.
+"Actual" was observed at commit 1ce6700 by running the rule parser, and confirmed with the real `dateparser` 1.5.1 and scikit-learn 1.9.1. Update it when behaviour is fixed.
 
 | Phrase | Expected | Actual at 1ce6700 |
 |---|---|---|
@@ -14,6 +14,9 @@
 | delete task 3 | delete_task 3, confirmed | create_task "delete 3" |
 | remind me at 5pm to call mom | add_reminder 17:00 | no date, title contains "pmm" |
 | remind me tomorrow 5 am to run | 05:00 | 17:00 |
+| remind me at 6 pm to call mom | add_reminder 18:00 | add_reminder without a date, which then fails |
+| remind me to stretch in 30 minutes | add_reminder +30 min | add_reminder without a date, which then fails |
+| remind me tomorrow at 9 am to submit report | add_reminder | create_task without a date |
 | check my balance | check_balance | chitchat |
 | add income 2500 | add_income 2500 | chitchat |
 | don't open chrome | no action | open_app chrome |

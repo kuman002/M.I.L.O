@@ -1,111 +1,153 @@
 # MILO Installation Guide
 
-## Prerequisites
+## Supported systems
 
-1. **Python 3.10 or higher**
-   - Download from: https://www.python.org/downloads/
-   - During installation, check "Add Python to PATH"
+| Item | Status |
+|---|---|
+| Windows 11, 64-bit, Python 3.11 | Tested (Python 3.11.18) |
+| Windows 10, 64-bit, Python 3.11 | Expected to work, not tested |
+| Python 3.10 or older | Not supported: NumPy, scikit-learn and torch need 3.11 |
+| Python 3.12 or newer | Not tested; the lock file is for 3.11 |
+| Linux, macOS | Not supported: app discovery uses the Windows registry (`winreg`) at startup |
 
-## Step-by-Step Installation
+You also need about 3 GB of free disk space, and internet access for the installation and the first voice model download (about 150 MB). A microphone is optional.
 
-### 1. Install Python Dependencies
+## Install
 
-Open terminal/command prompt in the project directory and run:
+1. Install 64-bit [Python 3.11](https://www.python.org/downloads/).
+2. In PowerShell, in the project folder:
 
-```bash
-pip install -r requirements.txt
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 ```
 
-**Troubleshooting PyAudio Installation:**
+This creates `venv\` and installs the exact versions in `requirements.lock`, checking each file's hash. If Python 3.11 is not found, add its path: `-Python C:\path\to\python.exe`.
 
-- **Windows:**
-  ```bash
-  pip install pipwin
-  pipwin install pyaudio
-  ```
+### With conda
 
-- **Linux (Ubuntu/Debian):**
-  ```bash
-  sudo apt-get update
-  sudo apt-get install portaudio19-dev python3-pyaudio
-  ```
+Setup installs into the active conda environment instead of creating `venv\`. Delete an existing `venv\` first, because MILO starts with it whenever it exists:
 
-- **macOS:**
-  ```bash
-  brew install portaudio
-  pip install pyaudio
-  ```
-
-### 2. Run the Application
-
-**Option 1: Using Python directly**
-```bash
-python src/main.py
+```powershell
+conda create -n milo_stable python=3.11
+conda activate milo_stable
+.\scripts\setup.ps1
 ```
 
-**Option 2: Using the batch launcher (Windows)**
-```bash
-launch_milo.bat
+### Manually
+
+```powershell
+py -3.11 -m venv venv
+venv\Scripts\python -m pip install --require-hashes -r requirements.lock
 ```
 
-**Option 3: Using scripts (all platforms)**
-```bash
-# Windows PowerShell
+Limits of the hash check: a few small packages (such as PyAutoGUI and word2number) are built from source, and pip downloads their build tools without a hash. The GPU and test packages below are pinned but not hash-checked.
+
+## Start
+
+Any of these works. All use `venv\` if it exists.
+
+```powershell
+.\launch_milo.bat
+```
+
+```powershell
 .\scripts\run.ps1
-
-# Windows Command Prompt
-.\scripts\run.bat
 ```
 
-## First Run
+The first start after installing is much slower than later ones, because Windows reads and scans several thousand new files. On the test computer it took 96 seconds, later starts 12 to 27. Wait; the window has not hung.
 
-1. The application will create a `data/` directory automatically
-2. A SQLite database (`milo.db`) will be created for storing your data
-3. **Voice recognition model** (faster-whisper) will download automatically on first use (~150MB)
-4. If voice recognition doesn't work, check that:
-   - Internet connection is available for initial model download
-   - Microphone permissions are granted
-   - Microphone is connected and working
+## Back up and restore
 
-## Verification
+Write a backup to another drive. MILO may stay open:
 
-To verify everything is working:
+```powershell
+.\venv\Scripts\python.exe scripts\backup.py create E:\milo-backups
+```
 
-1. **Test GUI**: Launch the application - you should see the MILO interface
-2. **Test Text Input**: Type "help" in the input field and press Enter
-3. **Test Voice**: Click "🎤 Start Listening" and say "hello" (model downloads automatically on first use)
+Restore it, on this or another computer. Close MILO first:
 
-## Common Issues
+```powershell
+.\venv\Scripts\python.exe scripts\backup.py restore E:\milo-backups\<file>.milobackup
+```
 
-### Issue: "No module named 'PyQt5'"
-**Solution**: Install dependencies: `pip install -r requirements.txt`
+With conda, activate `milo_stable` and use `python` instead of `.\venv\Scripts\python.exe`.
 
-### Issue: "faster-whisper not installed"
-**Solution**: Install faster-whisper: `pip install faster-whisper`
+- The file is encrypted with a passphrase of at least 12 characters. If you lose the passphrase, nobody can open the backup.
+- It contains the database (tasks, finances, habits, reminders, activity) and the key that decrypts the finances. It does not contain the PIN, voice profile, Google login, webcam photos or `.env`. On a new computer, MILO asks for a new PIN.
+- Restore first checks the backup. It then copies the current database and key to `data\before-restore-<date>` before it replaces them. That folder is not encrypted, so delete it when you no longer need it.
+- To undo a restore, close MILO and delete `milo.db`, `milo.db-wal` and `milo.db-shm` in `data`. Then move every `milo.db*` file from the `before-restore` folder to `data`, and `.vault_key` to `assets`.
+- If a restore is interrupted, for example by a power cut, run it again before you start MILO.
+- If `VAULT_MASTER_KEY` is set to a different key, restore stops and says so.
+- There are no automatic backups.
 
-### Issue: "PyAudio not found"
-**Solution**: Follow PyAudio installation instructions above
+## CPU and GPU
 
-### Issue: Voice recognition not working
-**Solution**: 
-- Verify microphone permissions
-- Ensure internet connection for initial model download
-- Check that `assets/milo_brain/` folder exists after first run
+The standard installation runs on the CPU. For an NVIDIA GPU, run setup first and then replace torch with the CUDA build:
 
-### Issue: Database errors
-**Solution**: 
-- Ensure `data/` directory exists and is writable
-- Delete `data/milo.db` to reset database
+```powershell
+venv\Scripts\python -m pip install torch==2.16.0+cu132 torchvision==0.29.2+cu132 --index-url https://download.pytorch.org/whl/cu132
+```
 
-## System Requirements
+MILO uses the GPU for speech recognition when `torch.cuda.is_available()` is true. This setup has not been tested on a GPU. faster-whisper may also need the NVIDIA cuBLAS and cuDNN libraries. To go back to the CPU build, delete `venv` and run setup again.
 
-- **OS**: Windows 10+, Linux, or macOS
-- **RAM**: 4GB minimum (8GB recommended for voice features)
-- **Storage**: 500MB for application + voice model (~150MB)
-- **Python**: 3.10 or higher
-- **Microphone**: Required for voice features (optional for text-only use)
-- **Internet**: Required once for initial voice model download
+## Test
 
-## Support
+Run the full tests in a copy of the project without your `data` folder: `test_gui_automation_qt.py` opens `data\milo.db` in the current folder.
 
-For issues or questions, refer to the project documentation or contact the development team.
+```powershell
+venv\Scripts\python -m pip install -r requirements-dev.txt
+```
+
+```powershell
+venv\Scripts\python -m pytest -q
+```
+
+`xfailed` tests are expected. They describe known problems that are not fixed yet, listed in `tests/test_open_findings.py`. When a problem is fixed, its test is reported as failed until its `finding` marker is removed.
+
+Two enrollment tests open the microphone if one is connected. To check only that the application starts and closes, without devices or your data:
+
+```powershell
+venv\Scripts\python tests\startup_cycle.py
+```
+
+## Change a dependency
+
+Edit the version in `requirements.txt`, then rebuild the lock with [uv](https://docs.astral.sh/uv/):
+
+```powershell
+uv pip compile requirements.txt --python-version 3.11 --python-platform windows --generate-hashes --no-annotate -o requirements.lock
+```
+
+Commit both files together and run the tests.
+
+### Version decisions
+
+| Package | Version | Reason |
+|---|---|---|
+| PyQt5 | 5.15.11, not 5.15.12 | 5.15.12 crashes at startup in Qt5Core, depending on the length of the install path. 5.15.11 did not crash at any tested length. |
+| pveagle | 2.0.1, not 3.x | 3.x changed `create_recognizer` and `process`. MILO then disables speaker checks without a message. |
+| opencv-python-headless | instead of opencv-python | easyocr installs the headless package anyway, and both write the same `cv2` folder. MILO opens no OpenCV windows. |
+| langchain-community | 0.4.2 | Upstream repository is archived. Used only as a fallback for Ollama. |
+| pillow | 13.0.0 (indirect) | CVE-2026-137940 has no fix yet. It needs a crafted image and image maths that MILO does not use. |
+
+## Troubleshooting
+
+**See which packages are missing or have another version**
+
+```powershell
+.\scripts\check_deps.ps1
+```
+
+**The window never appears, or Python stops without a message.** Check the PyQt5 version with the command above. It must be 5.15.11.
+
+**`running scripts is disabled on this system`.** Use `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1`, or `launch_milo.bat` to start.
+
+**A hash mismatch during installation.** Do not bypass it. Run setup again; if it repeats, the downloaded file is not the one that was tested.
+
+**`Access is denied` during installation.** Antivirus software may be holding a new file. Run setup again.
+
+**Voice recognition does not work.** Check the microphone permission in Windows. The first use needs internet access to download the model to `assets\milo_brain\`.
+
+**Speaker enrollment does not finish.** This is a known defect. Skip enrollment for now.
+
+**Database errors.** Close MILO and rename the `data` folder to start with an empty database. Do not delete it: it holds your only copy of your tasks, finances and reminders. Keep `assets\.vault_key` too, because finances cannot be read without it.

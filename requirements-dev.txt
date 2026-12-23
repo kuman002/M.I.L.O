@@ -1,0 +1,11 @@
+# Test tools. Install requirements.lock first, then:
+#   python -m pip install -r requirements-dev.txt
+pytest==9.2.0
+pytest-cov==7.1.0
+pytest-qt==4.5.0
+# Needed by the above, pinned so test runs are repeatable.
+coverage==7.18.0
+iniconfig==2.3.1
+pluggy==1.7.0
+Pygments==2.21.1
+# tests/test_voice_kaggle_accuracy.py also needs kagglehub and jiwer (large downloads); it skips without them.

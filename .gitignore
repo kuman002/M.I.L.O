@@ -47,6 +47,8 @@ Thumbs.db
 .env
 
 # Security artifacts
+*.milobackup
+*.restoring
 assets/.vault_key
 assets/.pin_hash
 assets/.pin_salt

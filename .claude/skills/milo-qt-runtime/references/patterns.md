@@ -36,3 +36,22 @@ WSL2, Python 3.14, synthetic rows, database and managers only (no charts or widg
 | 5,000 | 3.5 s | 1.0 s |
 
 A warm refresh still does one full decrypt, because `HabitManager.analyze_patterns` calls `db.get_balance()` and skips the cache.
+
+## PyQt5 versions
+Measured on Windows 11 with Python 3.11.18, 41 consecutive install path lengths (79 to 119 characters), only PyQt5 installed:
+
+| PyQt5 | SIP | Crashed starts |
+|---|---|---|
+| 5.15.12 | 12.20.2 | 62 of 123, at 25 of 41 path lengths |
+| 5.15.11 | 12.17.0 | 0 of 123 |
+| 5.15.11 | 12.20.2 | 0 of 82 |
+| 5.15.10 | 12.17.0 | 0 of 123 |
+
+The crash is an access violation in `VCRUNTIME140.dll`, called from `Qt5Core.dll` while `QSettings` reads a Qt resource. PyQt5 embeds a `qt.conf` with its install path as such a resource. The Qt files are the same version in all four rows, so the fault is in the PyQt5 5.15.12 build, not in MILO or SIP.
+A single successful start therefore proves nothing about another folder. Before accepting a new PyQt5 version, repeat the test over many path lengths.
+
+## Emoji output at startup
+MILO prints emoji. When Windows redirects output to a file or pipe it uses cp1252, and `print` then raises UnicodeEncodeError; `NLPParser` did this during start. `main()` now sets `errors="replace"` on both streams. Code that builds `MainWindow` without `main()` is not protected. Do not force UTF-8 in a test environment, because that hides the problem.
+
+## Start time after an install
+Startup check in a new environment, without Whisper, microphone or network: first start 96 s, second 27 s, then 12 to 23 s (Windows 11, Python 3.11.18). The time goes to first imports, mostly LangChain and PyTorch. A test limit under about 3 minutes can therefore look like a hang on the first run. Do not use `faulthandler.dump_traceback_later` to investigate: in this environment it crashed Python itself in 7 of 7 runs, against 0 of 15 without it.
