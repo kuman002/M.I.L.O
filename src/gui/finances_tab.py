@@ -131,9 +131,12 @@ class FinancesTab(BaseTab):
             category = self.trans_category.currentText().lower()
             
             if trans_type == "income":
-                self.assistant.finance_manager.add_income(category, amount)
+                result = self.assistant.finance_manager.add_income(category, amount)
             else:
-                self.assistant.finance_manager.add_expense(category, amount)
+                result = self.assistant.finance_manager.add_expense(category, amount)
+            if not result['success']:
+                QMessageBox.warning(self, "Not saved", result['message'])
+                return
             
             self.trans_amount.clear()
             self.load_transactions()
@@ -229,11 +232,8 @@ class FinancesTab(BaseTab):
         reply = QMessageBox.question(self, "Confirm", "Delete this transaction?")
         if reply == QMessageBox.Yes:
             try:
-                self.assistant.finance_manager.db.conn.execute(
-                    "DELETE FROM finances WHERE id = ?",
-                    (trans_id,)
-                )
-                self.assistant.finance_manager.db.conn.commit()
+                with self.assistant.finance_manager.db.conn as conn:
+                    conn.execute("DELETE FROM finances WHERE id = ?", (trans_id,))
                 self.assistant.finance_manager._invalidate_cache()
                 self.load_transactions()
                 self.refresh()

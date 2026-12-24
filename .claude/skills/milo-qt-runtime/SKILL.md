@@ -18,7 +18,7 @@ What runs on which thread, when, and what the user sees. Correctness of stored v
 
 ## Procedure
 1. List each call in the change that can take more than about 50 ms: model, microphone, network, OCR, full finance decrypt, `speak(wait=True)`. It must not run on the GUI thread.
-2. For worker code, confirm it touches no widget and that results return through a signal. Remember it shares the database connection.
+2. For worker code, confirm it touches no widget and that results return through a signal. Each thread has its own database connection; never pass a cursor between threads.
 3. For timer handlers, ask what happens if the timer fires again while a modal dialog is open. `exec_`, `QMessageBox` and `processEvents` all allow it.
 4. For lifecycle, check order at start, on PIN cancel and in `closeEvent` with a worker still running.
 5. For UI, check: failed saves are shown, destructive dialogs default to No and name the item, icon buttons have accessible names, focus is visible, both themes meet 4.5:1 for text and 3:1 for large text and controls.

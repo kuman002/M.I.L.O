@@ -1,16 +1,12 @@
 import json
 import re
 from difflib import SequenceMatcher
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Dict, Optional, List, Tuple
-import dateparser
 
-try:
-    from word2number import w2n
-    WORD2NUMBER_AVAILABLE = True
-except Exception:
-    w2n = None
-    WORD2NUMBER_AVAILABLE = False
+from .command_values import (
+    WAKE_RE, When, mentions_money, normalize, parse_amount, parse_when, strip_lead, words_to_digits,
+)
 
 try:
     from sklearn.feature_extraction.text import TfidfVectorizer
@@ -20,6 +16,51 @@ except Exception:
     TfidfVectorizer = None
     LogisticRegression = None
     SKLEARN_AVAILABLE = False
+
+# The only actions an LLM reply can lead to. It can never delete, open files, type or click.
+LLM_INTENTS = frozenset({
+    "create_task", "add_reminder", "add_expense", "add_income", "open_app", "list_tasks",
+    "check_balance", "time_query", "greeting", "help", "chitchat", "unknown",
+})
+
+ADD = r"(?:add|create|make|new|set|put|log|record)\s+(?:(?:an?|the|my|new|another)\s+)*"
+TASK_LEAD_RE = re.compile(rf"^(?:{ADD}(?:task|to ?do|vela)\b(?: list)?|new task\b|task add\b|add to (?:my|the) (?:to ?do )?list\b)")
+REMIND_RE = re.compile(
+    rf"(?:\b{ADD})?\b(?:reminder|alarm)\b(?: put\b)?|\bremind(?: me)?\b|\b(?:ping|alert|notify) me\b"
+    r"|\bwake me(?: up)?(?: with an alarm)?\b"
+)
+_PERIOD = r"(?:day|week|month|year|hour|minute|morning|afternoon|evening|night|weekday|weekend|(?:mon|tues|wednes|thurs|fri|satur|sun)day)"
+REPEAT_RE = re.compile(rf"\b(?:every|each)\s*(?:single |other |\d+ )?{_PERIOD}s?\b|\b(?:daily|weekly|monthly|hourly)(?= at\b|$)")
+
+# A sentence about money that the user has not spent
+NOT_SPENT_RE = re.compile(
+    r"\b(?:\w+n't|dont|didnt|havent|wont|not|never|without|instead|tomorrow|next|need|want|(?:is|are|was) (?:rs |inr |[$₹] ?)?\d+|will|would|should|might|going to|plan|if|owes?|costs|"
+    r"tasks?|to ?do)\b|^(?:show|list|display|find|tell|how|what)\b"
+)
+OWN_PAYMENT_RE = re.compile(
+    r"(?:^|\b(?:today|yesterday|and|then|i|we|i've|we've|i have|we have) )(?:just |also |only |already )*(?:spent|spend|paid|bought)\b"
+)
+
+EXPENSE_HINTS = (
+    "food", "lunch", "dinner", "coffee", "tea", "restaurant", "transport", "uber", "taxi",
+    "bus", "train", "auto", "petrol", "fuel", "shopping", "grocery", "groceries", "medicine", "doctor",
+    "rent", "recharge", "bill", "internet", "electricity", "movie",
+)
+EXPENSE_CATEGORIES = {
+    "food": ("food", "lunch", "dinner", "burger", "coffee", "restaurant", "sapadu"),
+    "transport": ("uber", "taxi", "bus", "train", "auto", "petrol"),
+    "shopping": ("amazon", "clothes", "shopping", "gift"),
+    "health": ("medicine", "doctor", "gym", "health"),
+}
+EFFORT_WORDS = (
+    "finish", "code", "build", "study", "prepare", "debug", "write", "work", "assignment", "report",
+    "create", "creating", "design", "make", "update", "ui", "dashboard",
+)
+
+
+def has_word(text: str, *words: str) -> bool:
+    return bool(re.search(rf"\b(?:{'|'.join(words)})s?\b", text))
+
 
 class NLPParser:
     """
@@ -32,7 +73,6 @@ class NLPParser:
 
         self.llm = None
         self._llm_disabled = False
-        self._warned_unavailable = False
         self._app_catalog: List[str] = [
             "notepad", "calculator", "paint", "word", "excel", "powerpoint",
             "chrome", "firefox", "edge", "brave", "opera", "browser",
@@ -109,15 +149,6 @@ class NLPParser:
         except Exception:
             return None, 0.0
 
-    def _has_ambiguous_time_reference(self, text_lower: str) -> bool:
-        """Detect phrases where hour is present but AM/PM is missing (e.g., 'tomorrow 4', 'at 5')."""
-        if re.search(r"\b\d{1,2}(?::\d{2})?\s*(am|pm)\b", text_lower):
-            return False
-        return bool(
-            re.search(r"\b(?:today|tomorrow|tonight)\s+\d{1,2}(?::\d{2})?\b", text_lower)
-            or re.search(r"\bat\s+\d{1,2}(?::\d{2})?\b", text_lower)
-        )
-
     def _init_llm(self):
         try:
             from langchain_ollama import OllamaLLM
@@ -160,6 +191,7 @@ class NLPParser:
            - "open_app": If user wants to launch software (browser, code, etc).
            - "list_tasks": If user wants to see their current workload.
            - "greeting": Casual hellos.
+           - "chitchat": Anything else, including questions and general conversation.
 
         Current system time: {current_time}
         You MUST respond ONLY with a valid JSON object.
@@ -169,69 +201,72 @@ class NLPParser:
         """
 
     def parse(self, text: str) -> dict:
-        """Parse user text via Ollama when available, fallback to local rules otherwise."""
+        """Parse a command with the local rules, and ask the LLM only when they do not recognise it."""
         if not text:
             return {"intent": "unknown", "entities": {}, "original_text": text, "confidence": 0.0}
 
         print(f"[NLP] Parsing: '{text}'")  # Debug log
+        result = self._fallback_parse(text)
+        if result["intent"] == "chitchat" and self.llm is not None and not self._llm_disabled:
+            result = self._ask_llm(text) or result
+        print(f"[NLP] Result - Intent: {result['intent']}, Confidence: {result['confidence']}")
+        return result
 
-        if self.llm is None or self._llm_disabled:
-            result = self._fallback_parse(text)
-            print(f"[NLP] Fallback result - Intent: {result['intent']}, Confidence: {result.get('confidence', 0.0)}")
-            return result
+    def _ask_llm(self, text: str) -> Optional[Dict[str, Any]]:
+        """Return the LLM's reading of the text, or None when its reply cannot be used.
 
-        prompt = f"{self._get_system_prompt()}\n\nUser: \"{text}\"\nOutput:"
+        The LLM only chooses the kind of action and the wording of a title. Amounts, times and
+        app names always come from the user's own words.
+        """
         try:
-            response = self.llm.invoke(prompt)
-            parsed_data = json.loads(response)
-
-            if "intent" not in parsed_data:
-                parsed_data["intent"] = "unknown"
-            if "entities" not in parsed_data:
-                parsed_data["entities"] = {}
-
-            # Defensive post-processing for ambiguous time references in tasks.
-            if parsed_data.get("intent") == "create_task" and self._has_ambiguous_time_reference(text.lower()):
-                parsed_data["entities"].setdefault("missing_entity", "meridiem")
-                parsed_data["entities"].setdefault("clarification_prompt", "Did you mean AM or PM for that time?")
-
-            parsed_data["original_text"] = text
-            parsed_data["confidence"] = 0.99
-            print(f"[NLP] LLM result - Intent: {parsed_data['intent']}, Confidence: {parsed_data['confidence']}")
-            return parsed_data
+            response = self.llm.invoke(f"{self._get_system_prompt()}\n\nUser: \"{text}\"\nOutput:")
         except Exception as e:
             self._llm_disabled = True
-            if not self._warned_unavailable:
-                print(f"⚠️ Ollama unavailable, switching to offline NLP fallback: {e}")
-                self._warned_unavailable = True
-            result = self._fallback_parse(text)
-            print(f"[NLP] Fallback result - Intent: {result['intent']}, Confidence: {result.get('confidence', 0.0)}")
-            return result
+            print(f"⚠️ Ollama unavailable, switching to offline NLP fallback: {e}")
+            return None
+
+        try:
+            data = json.loads(response)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        intent, entities = data.get("intent"), data.get("entities")
+        if not isinstance(intent, str) or intent not in LLM_INTENTS or not isinstance(entities, dict):
+            return None
+
+        t = self._normalize_text(text)
+        title = entities.get("title")
+        title = title.strip()[:200] if isinstance(title, str) else ""
+        if intent == "create_task":
+            return self._task(text, t, title)
+        if intent == "add_reminder":
+            return self._reminder(text, t, title)
+        if intent in ("add_expense", "add_income"):
+            # The rules did not see a payment here, so the user has to say it plainly.
+            word = "expense" if intent == "add_expense" else "income"
+            return self._result(text, intent, 0.9, clarification_prompt=(
+                f"If you want to save an {word}, please say the amount like this: 'add {word} 500'."))
+        if intent == "open_app":
+            app_name = self._find_app(t)
+            return self._result(text, "open_app", 0.9, app_name=app_name) if app_name else None
+        return self._result(text, intent, 0.9)
+
+    @staticmethod
+    def _result(raw_text: str, intent: str, confidence: float, **entities) -> Dict[str, Any]:
+        return {"intent": intent, "entities": entities, "original_text": raw_text, "confidence": confidence}
 
     def _normalize_text(self, text: str) -> str:
-        """Heavily normalize text for more consistent parsing"""
-        t = text.lower().strip()
-        # Normalize time markers
-        t = t.replace("p.m.", "pm").replace("a.m.", "am").replace("pm.", "pm").replace("am.", "am")
-        t = t.replace("b.m.", "pm").replace("b.m", "pm").replace("b m", "pm")
-        # Phonetic corrections
-        t = t.replace("wapan", "open").replace("warp", "open")
-        t = t.replace("toss", "task").replace("add a toss", "add task")
-        t = t.replace("had it asked", "add task").replace("i ask for", "add task for")
-        t = t.replace("foot", "food")
-        # Common typos
-        t = t.replace("5p", "5 pm").replace("5am", "5 am").replace("5pm", "5 pm")
-        t = t.replace("power point", "powerpoint").replace("our point", "powerpoint")
-        # Tanglish specific phonetic fixes
-        t = t.replace("later", "slide").replace("layer", "slide").replace("ball", "podu").replace("bow", "podu")
-
-        # Voice mis-hearing fixes for app launches (especially notepad)
-        t = re.sub(r"\b(note\s*pad|not\s*pad|notebad|not\s*bad|north\s*bad|noth\s*bad|noths\s*bad|north\s*pad)\b", "notepad", t)
-
-        # Normalize punctuation noise from speech-to-text
-        t = re.sub(r"[^a-z0-9\s]", " ", t)
-        t = re.sub(r"\s+", " ", t).strip()
-        return t
+        """Normalize text for matching, without changing amounts and times"""
+        t = normalize(strip_lead(text))
+        # Speech-to-text corrections
+        t = re.sub(r"\b(?:wapan|warp)\b", "open", t)
+        t = re.sub(r"\b(add|create|new) (a )?toss\b", r"\1 task", t)
+        t = re.sub(r"^had it asked\b", "add task", t)
+        t = re.sub(r"^i ask for\b", "add task for", t)
+        t = re.sub(r"\b(for|on) foot\b", r"\1 food", t)
+        t = re.sub(r"\b(?:power|our) point\b", "powerpoint", t)
+        return re.sub(r"\b(next|previous) (?:later|layer)\b", r"\1 slide", t)
 
     def _app_similarity(self, left: str, right: str) -> float:
         return SequenceMatcher(None, left, right).ratio()
@@ -246,39 +281,33 @@ class NLPParser:
                 phrases.append(" ".join(words[index:index + size]))
         return phrases
 
+    def _find_app(self, phrase: str) -> Optional[str]:
+        """Return the app named in the phrase as whole words, preferring the longest name."""
+        names = {**{app: app for app in self._app_catalog}, **self._app_aliases}
+        for name in sorted(names, key=len, reverse=True):
+            if re.search(rf"\b{re.escape(name)}\b", phrase):
+                return names[name]
+        return None
+
     def _extract_open_app_name(self, text_lower: str) -> Optional[str]:
-        # Keep only the command segment when user says multiple clauses.
-        open_markers = ["open", "launch", "start", "run", "kholo", "pannu"]
-        marker_positions = [(marker, text_lower.find(marker)) for marker in open_markers if marker in text_lower]
-        if not marker_positions:
+        found = re.search(r"\b(open|launch|start|run|fire up|kholo|pannu)\b\s*(.*)", text_lower)
+        if not found:
             return None
 
-        marker, marker_pos = min(marker_positions, key=lambda item: item[1])
-        phrase = text_lower[marker_pos + len(marker):].strip()
+        # Keep only the command segment when user says multiple clauses.
+        phrase = re.split(r"\b(?:and|then|after that|for me|please)\b", found[2])[0]
+        phrase = re.sub(r"^(?:the|my|an?)\s+", "", phrase.strip())
         if not phrase:
             return None
+        if found[1] in ("start", "run"):  # 'start code review' is not a request for an app
+            return self._app_aliases.get(phrase) or (phrase if phrase in self._app_catalog else None)
 
-        phrase = re.split(r"\b(and|then|after that|for me|please)\b", phrase)[0].strip()
-        phrase = re.sub(r"\s+", " ", phrase)
-
-        if phrase in self._app_aliases:
-            return self._app_aliases[phrase]
-
-        # Substring checks against canonical app names and aliases
-        for app in self._app_catalog:
-            if app in phrase:
-                return app
-        for alias, app in self._app_aliases.items():
-            if alias in phrase:
-                return app
-
-        words = phrase.split()
-        candidates = self._generate_ngrams(words, max_n=3)
-        if not candidates:
-            return None
+        app = self._find_app(phrase)
+        if app:
+            return app
 
         best_match: Optional[Tuple[str, float]] = None
-        for candidate in candidates:
+        for candidate in self._generate_ngrams(phrase.split(), max_n=3):
             for app in self._app_catalog:
                 score = self._app_similarity(candidate, app)
                 if best_match is None or score > best_match[1]:
@@ -292,397 +321,193 @@ class NLPParser:
             return best_match[0]
         return None
 
-    def _extract_quoted_or_tail(self, text_lower: str, lead_pattern: str) -> str:
-        working = re.sub(lead_pattern, "", text_lower, count=1).strip(" .,!?")
-        quoted_match = re.search(r"['\"]([^'\"]+)['\"]", working)
-        if quoted_match:
-            return quoted_match.group(1).strip()
-        return working.strip()
-
     def _fallback_parse(self, text: str) -> Dict[str, Any]:
-        """
-        Advanced rule-based fallback when the LLM is unavailable.
-        Uses a combination of keyword matching, regex, and dateparser.
-        """
-        raw_text = text
-        text_lower = self._normalize_text(text)
-        
-        # 1. Pre-process numbers (e.g., "five" -> "5")
-        text_with_digits = self._convert_words_to_numbers(text_lower)
-        
-        entities: Dict[str, Any] = {}
-        confidence = 0.75
+        """Rule-based parsing. Every rule matches whole words, and the first matching rule wins."""
+        t = self._normalize_text(text)
+        greeted = bool(WAKE_RE.match(text.strip()))
+        greeting = re.match(r"(?:hello|hi|hey|yo|vanakkam|namaskaram)\b(?: (?:there|buddy|everyone))?\s*", t)
+        if greeting:
+            greeted = True
+            t = strip_lead(t[greeting.end():])
+        if not t:
+            return self._result(text, "greeting" if greeted else "unknown", 0.95)
 
-        # 2. Priority: Special Commands (Short Circuits)
-        if any(word in text_lower for word in ["hello", "hi", "hey", "vanakkam", "namaskaram"]):
-            return {"intent": "greeting", "entities": {}, "original_text": raw_text, "confidence": 0.95}
-        
-        if "help" in text_lower:
-            return {"intent": "help", "entities": {}, "original_text": raw_text, "confidence": 0.95}
+        t = re.sub(r"^(?:do not|don'?t) (?:let me )?forget (?:to |about )?", "", t)
+        if re.match(r"(?:i )?(?:don'?t|do not|never)\b", t):
+            return self._result(text, "unknown", 0.95)
+        if re.match(r"(?:i need |show )?help\b", t):
+            return self._result(text, "help", 0.95)
 
-        # 3. Intent Detection: Presentation Control (Very Specific)
-        if any(phrase in text_lower for phrase in ["next slide", "advance slide", "next page", "adutha slide"]):
-            return {"intent": "next_slide", "entities": {}, "original_text": raw_text, "confidence": 0.98}
-        if any(phrase in text_lower for phrase in ["previous slide", "prev slide", "go back slide", "paya slide"]):
-            return {"intent": "prev_slide", "entities": {}, "original_text": raw_text, "confidence": 0.98}
+        slide = re.fullmatch(
+            r"(?:go |move )?(?:to )?(?:the )?"
+            r"(?:(next|advance|adutha)|previous|prev|paya|go back) (?:slide|page)(?: please)?", t)
+        if slide:
+            return self._result(text, "next_slide" if slide[1] else "prev_slide", 0.98)
 
-        # 3.5 Local classifier hint (defensive fallback when LLM is unavailable)
-        predicted_intent, predicted_conf = self._predict_intent_local(text_lower)
+        digits = re.sub(r"^task (\d+) (?:is )?(done|completed?|finished)$", r"complete task \1", words_to_digits(t))
+        numbered = re.fullmatch(
+            r"(?:(delete|remove|cancel|erase)|complete|finish|mark|close) (?:the |my )?task "
+            r"(?:number |no )?#?(\d{1,9})(?: (?:as )?(?:done|completed?|finished))?", digits)
+        if numbered:
+            intent = "delete_task" if numbered[1] else "complete_task"
+            return self._result(text, intent, 0.95, task_id=int(numbered[2]))
+        if re.match(r"(?:delete|remove|cancel|erase|clear)\b", t):
+            return self._result(text, "delete_task" if re.search(r"\btasks?\b", t) else "unknown", 0.9)
+        if re.match(r"(?:complete|finish|mark|close) (?:the |my )?tasks?\b", t):
+            return self._result(text, "complete_task", 0.9)
 
-        # 4. Intent Detection: Expenses (Triggered by currency or spent keywords)
-        expense_keywords = ["spent", "paid", "cost", "dropped", "bought", "selavu", "expense", "recorded", "kharcha", "spend", "spent"]
-        currency_keywords = ["rupees", "rs", "bucks", "dollars", "$", "inr"]
-        expense_category_hints = [
-            "food", "lunch", "dinner", "coffee", "tea", "restaurant", "transport", "uber", "taxi",
-            "bus", "train", "auto", "petrol", "fuel", "shopping", "grocery", "medicine", "doctor",
-            "rent", "recharge", "bill", "internet", "electricity", "movie"
-        ]
-        
-        amount_match = re.search(r"(\d+(?:\.\d{1,2})?)", text_with_digits)
-        has_expense_keyword = any(kw in text_lower for kw in expense_keywords)
-        has_currency = any(cur in text_lower for cur in currency_keywords)
-        has_category_hint = any(cat in text_lower for cat in expense_category_hints)
-        has_add_like = any(kw in text_lower for kw in ["add", "log", "record", "put", "spent", "pay", "paid"])
-        looks_like_task_or_reminder = any(kw in text_lower for kw in ["task", "todo", "remind", "reminder", "alarm"])
+        if re.match(r"type\b", t):
+            typed_text = t[len("type"):].strip()
+            if typed_text:
+                return self._result(text, "computer_type", 0.94, text=typed_text)
 
-        # Order-agnostic expense detection:
-        # examples: "for food add 50", "add 250 for taxi", "spent 120 tea"
-        is_likely_expense = bool(amount_match) and (
-            has_expense_keyword
-            or has_currency
-            or ((has_add_like or "for" in text_lower) and has_category_hint and not looks_like_task_or_reminder)
-        )
+        if TASK_LEAD_RE.match(t):
+            return self._task(text, t)
+        if re.match(r"(?:show|list|display|read|tell me|what)\b.*\b(?:tasks?|to ?dos?|to ?do list)\b", t):
+            return self._result(text, "list_tasks", 0.9)
+        if re.match(r"(?:check|show|display|tell me|what|how much|my|balance)\b.*\bbalance\b|balance\b", t):
+            return self._result(text, "check_balance", 0.9)
 
-        if is_likely_expense or (predicted_intent == "add_expense" and predicted_conf >= 0.72 and amount_match):
-            if amount_match:
-                entities["amount"] = float(amount_match.group(1))
-                # Extract category
-                cat_map = {
-                    "food": ["food", "lunch", "dinner", "burger", "coffee", "restaurant", "sapadu"],
-                    "transport": ["uber", "taxi", "bus", "train", "auto", "petrol"],
-                    "shopping": ["amazon", "clothes", "shopping", "gift"],
-                    "health": ["medicine", "doctor", "gym", "health"]
-                }
-                entities["category"] = "other"
-                for cat, keywords in cat_map.items():
-                    if any(kw in text_lower for kw in keywords):
-                        entities["category"] = cat
-                        break
-                return {"intent": "add_expense", "entities": entities, "original_text": raw_text, "confidence": 0.9}
+        money = mentions_money(digits) and not NOT_SPENT_RE.search(digits)
+        if re.match(rf"{ADD}(?:income|salary)\b", t):
+            return self._money(text, t, "add_income")
+        if re.match(rf"{ADD}(?:expenses?|kharcha|selavu|spending)\b|expense add\b", t):
+            return self._money(text, t, "add_expense")
+        if money and (re.match(r"(?:i |we )?(?:just )?(?:earned|got paid)\b", t)
+                      or re.match(r"(?:i |we )?(?:just )?received\b.*(?:\b(?:rupees?|rs|inr|dollars?)\b|[$₹])", t)):
+            return self._money(text, t, "add_income")
+        if money and re.match(r"(?:i |we )?(?:just )?(?:spent|paid|bought)\b", t):
+            return self._money(text, t, "add_expense")
 
-        # 5. Intent Detection: Reminders & Tasks (Natural Language Date Extraction)
-        # Apply Psychological Rules: Effort vs Time
-        
-        # EFFORT triggers (Tasks)
-        effort_words = ["finish", "code", "build", "study", "prepare", "debug", "write", "work", "assignment", "report", "create", "creating", "design", "make", "update", "ui", "dashboard"]
-        # TIME triggers (Reminders)
-        time_words = ["remind", "alarm", "ping", "alert", "notify", "ping", "call", "check oven", "drink water"]
-        
-        is_explicit_reminder = any(kw in text_lower for kw in ["remind", "alarm", "ping", "alert"])
-        is_high_effort = any(kw in text_lower for kw in effort_words)
-        
-        # Heuristic: If it has an exact time but NO effort words, it's a reminder.
-        # If it has effort words, it's a task, even if it has a due date.
-        is_task = is_high_effort or (any(kw in text_lower for kw in ["task", "todo", "list", "vela"]) and not is_explicit_reminder)
-        is_reminder = is_explicit_reminder or (not is_task and any(kw in text_lower for kw in ["at", "in", "am", "pm"]) and any(kw in text_lower for kw in time_words))
-        
-        if is_reminder or is_task:
-            # Try to extract date/time using dateparser
-            extracted_dt = self._extract_date_with_parser(text_with_digits)
-            if extracted_dt:
-                entities["date"] = extracted_dt.strftime('%Y-%m-%d %H:%M:%S')
-                if self._has_ambiguous_time_reference(text_lower):
-                    entities["missing_entity"] = "meridiem"
-                    entities["clarification_prompt"] = "Did you mean AM or PM for that time?"
-            
-            # Clean title extraction
-            entities["title"] = self._surgical_title_extraction(text_lower, is_task=is_task)
-            
-            if is_reminder and not is_high_effort:
-                return {"intent": "add_reminder", "entities": entities, "original_text": raw_text, "confidence": 0.88}
-            else:
-                # Handle list tasks vs create task
-                if any(w in text_lower for w in ["show", "list", "display", "what are"]):
-                    return {"intent": "list_tasks", "entities": {}, "original_text": raw_text, "confidence": 0.9}
-                
-                # Check for priority
-                if any(w in text_lower for w in ["urgent", "important", "high priority", "mukkiyam"]):
-                    entities["priority"] = "high"
-                else:
-                    entities["priority"] = "medium"
-                return {"intent": "create_task", "entities": entities, "original_text": raw_text, "confidence": 0.85}
+        # Context-aware computer-use intents
+        if re.match(r"(?:click|tap)\b", t) and re.search(r"\b(?:on|link|button|text)\b", t):
+            target = re.sub(r"\b(?:click|tap|on|the|link|button|text|for|please)\b", " ", t)
+            target = re.sub(r"\s+", " ", target).strip()
+            if target:
+                return self._result(text, "computer_click_text", 0.9, target_text=target)
+
+        search = re.search(r"(?:^|\b(?:and|then) )(?:search|google|find|thedu|sollu)\b(.*)", t)
+        if search:
+            in_browser = re.search(r"\b(?:for|in (?:browser|chrome|brave|edge|firefox)|here)\b", t)
+            query = re.sub(r"\b(?:in (?:browser|chrome|brave|edge|firefox)|here|please)\b", " ", search[1])
+            query = re.sub(r"\s+", " ", query).strip()
+            query = re.sub(r"^(?:search )?(?:for |about )?", "", query)
+            if query:
+                on_page = in_browser and re.match(r"(?:search|find)\b", t)
+                return self._result(text, "computer_search" if on_page else "google_search", 0.92, query=query)
+
+        question = re.match(
+            r"(?:what|how|why|who|when|where|which|is|are|was|were|do|does|did|should|would|will|if)\b", t)
+        if re.match(r"(?:open|launch|start|run|fire up|kholo)\b", t) or (
+                not question and re.search(r"\b(?:open|launch|kholo|pannu)\b", t)):
+            app_name = self._extract_open_app_name(t)
+            if app_name:
+                return self._result(text, "open_app", 0.95, app_name=app_name)
+
+        if REMIND_RE.search(t) and not re.match(r"(?:show|list|display|what|which|how|why|did|is|are)\b", t):
+            return self._reminder(text, t)
+
+        if not question:
+            if money and has_word(t, "salary", "credited", "refund", "refunded", "income", "cashback"):
+                return self._result(text, "add_income", 0.9, clarification_prompt=(
+                    "Is that income? If so, please say the amount like this: 'add income 500'."))
+            someone_paid = has_word(t, "spent", "spend", "paid", "bought")
+            if money and (OWN_PAYMENT_RE.search(t) if someone_paid else (
+                has_word(t, "cost me", "cost us", "expense", "selavu", "kharcha")
+                or (re.search(r"\b(?:rupees?|rs|inr|bucks?|dollars?)\b|[$₹]", t) and has_word(t, *EXPENSE_HINTS))
+                or (has_word(t, "add", "log", "record", "put", "for") and has_word(t, *EXPENSE_HINTS))
+            )):
+                return self._money(text, t, "add_expense")
+            if re.search(r"\b(?:tasks?|to ?do|vela|(?:my|the) list)\b", t):
+                return self._task(text, t)
+            if has_word(t, "call", "drink water", "check oven") and self._when(t).status in ("ok", "meridiem"):
+                return self._reminder(text, t)
+            if has_word(t, *EFFORT_WORDS):
+                return self._task(text, t)
 
         # Classifier-based simple routes for intents that do not require heavy entity extraction.
+        predicted_intent, predicted_conf = self._predict_intent_local(t)
         if predicted_conf >= 0.78 and predicted_intent in {"check_balance", "list_tasks", "time_query", "greeting", "help"}:
-            return {"intent": predicted_intent, "entities": {}, "original_text": raw_text, "confidence": predicted_conf}
+            return self._result(text, predicted_intent, predicted_conf)
 
-        # 6. Intent Detection: Apps / Search (More Robust)
-        # Context-aware computer-use intents
-        if re.match(r"^(milo[\s,]+)?(type|write|enter)\b", text_lower):
-            typed_text = self._extract_quoted_or_tail(text_lower, r"^(milo[\s,]+)?(type|write|enter)\b")
-            if typed_text:
-                entities["text"] = typed_text
-                return {"intent": "computer_type", "entities": entities, "original_text": raw_text, "confidence": 0.94}
+        return self._result(text, "greeting" if greeted else "chitchat", 0.5)
 
-        if re.search(r"\b(click|tap)\b", text_lower) and re.search(r"\b(on|link|button|text)\b", text_lower):
-            target = text_lower
-            target = re.sub(r"\b(click|tap)\b", "", target)
-            target = re.sub(r"\b(on|the|link|button|text|for|please)\b", " ", target)
-            target = re.sub(r"\s+", " ", target).strip(" .,!?")
-            quoted_match = re.search(r"['\"]([^'\"]+)['\"]", text_lower)
-            if quoted_match:
-                target = quoted_match.group(1).strip()
-            if target:
-                entities["target_text"] = target
-                return {"intent": "computer_click_text", "entities": entities, "original_text": raw_text, "confidence": 0.9}
-
-        if re.search(r"\b(search|find)\b", text_lower) and re.search(r"\b(for|in browser|in chrome|in brave|in edge|in firefox|here)\b", text_lower):
-            query = text_lower
-            query = re.sub(r"\b(search|find)\b", "", query, count=1)
-            query = re.sub(r"\b(for|in browser|in chrome|in brave|in edge|in firefox|here|please)\b", " ", query)
-            query = re.sub(r"\s+", " ", query).strip(" .,!?")
-            if query:
-                entities["query"] = query
-                return {"intent": "computer_search", "entities": entities, "original_text": raw_text, "confidence": 0.92}
-
-        # Check Search first to allow "open browser and search..."
-        if any(kw in text_lower for kw in ["search", "google", "find", "thedu", "sollu"]):
-            query = text_lower
-            for kw in ["search for", "search what is", "search about", "search", "google", "find", "thedu", "sollu"]:
-                query = query.replace(kw, "")
-            query = query.strip(" ?.")
-            if query:
-                entities["query"] = query
-                return {"intent": "google_search", "entities": entities, "original_text": raw_text, "confidence": 0.9}
-
-        if any(kw in text_lower for kw in ["open", "launch", "start", "run", "kholo", "pannu"]):
-            app_name = self._extract_open_app_name(text_lower)
-            if app_name:
-                entities["app_name"] = app_name
-                return {"intent": "open_app", "entities": entities, "original_text": raw_text, "confidence": 0.95}
-
-        # 7. Fallback to Chitchat
-        return {"intent": "chitchat", "entities": {}, "original_text": raw_text, "confidence": 0.5}
-
-    def _convert_words_to_numbers(self, text: str) -> str:
-        """Convert 'five' to '5', etc. using word2number"""
-        fallback_numbers = {
-            "zero": 0,
-            "one": 1,
-            "two": 2,
-            "three": 3,
-            "four": 4,
-            "five": 5,
-            "six": 6,
-            "seven": 7,
-            "eight": 8,
-            "nine": 9,
-            "ten": 10,
-        }
-
-        def _word_to_number(token: str):
-            if WORD2NUMBER_AVAILABLE and w2n is not None:
-                return w2n.word_to_num(token)
-            return fallback_numbers.get(token)
-
-        words = text.split()
-        new_words = []
-        i = 0
-        while i < len(words):
-            # Try to find sequences of number words
-            try:
-                # This is a bit simplified; w2n.word_to_num can be aggressive
-                # We only want to convert if it's clearly a number
-                potential_num = words[i]
-                if potential_num in ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]:
-                    converted = _word_to_number(potential_num)
-                    new_words.append(str(converted) if converted is not None else potential_num)
-                else:
-                    new_words.append(potential_num)
-            except:
-                new_words.append(words[i])
-            i += 1
-        return " ".join(new_words)
-
-    def _extract_date_with_parser(self, text: str) -> Optional[datetime]:
-        """Use dateparser to find dates in text."""
-        lower_text = text.lower().strip()
-
-        # Handle bare-hour schedule phrases explicitly (e.g., "tomorrow 4", "today 9").
-        bare_hour = re.search(r"\b(today|tomorrow|tonight)\s+(\d{1,2})(?::(\d{2}))?\b", lower_text)
-        if bare_hour:
-            day_word = bare_hour.group(1)
-            hour = int(bare_hour.group(2))
-            minute = int(bare_hour.group(3) or "0")
-
-            now = datetime.now()
-            day_offset = 1 if day_word == "tomorrow" else 0
-
-            # Prefer PM for ambiguous spoken hour in common task planning.
-            if 1 <= hour <= 7:
-                hour += 12
-
-            target = (now + timedelta(days=day_offset)).replace(
-                hour=hour % 24,
-                minute=minute,
-                second=0,
-                microsecond=0,
-            )
-            if day_word in ("today", "tonight") and target <= now:
-                target += timedelta(days=1)
-            return target
-
-        # Find time-related keywords to narrow down the search
-        time_keywords = ["tomorrow", "today", "tonight", "next", "in", "at", "am", "pm", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
-        
-        # Check if any time keyword exists
-        if not any(kw in text.lower() for kw in time_keywords):
-            return None
-
-        # Surgical cleaning of the date string to help dateparser
-        # We try to extract phrases starting with 'at', 'in', 'on', or specific time words
-        settings = {'PREFER_DATES_FROM': 'future', 'RELATIVE_BASE': datetime.now()}
-        
-        # Try full text first
-        dt = dateparser.parse(text, settings=settings)
-        if dt:
-            return dt
-            
-        return None
-
-    def _surgical_title_extraction(self, text: str, is_task: bool = False) -> str:
-        """
-        Surgically removes command words and time markers to leave only the core title.
-        Fixes bugs like 'interview pmm' from 'interview at 5pm'.
-        """
-        source_text = text.lower()
-        t = source_text
-        
-        # 1. Remove obvious command prefixes
-        prefixes = [
-            r"\badd task to\b", r"\badd task for\b", r"\bcreate task for\b", r"\bset reminder for\b",
-            r"\bi need to\b", r"\bi have to\b", r"\bremind me to\b", r"\bput\b", r"\badd\b", r"\btask\b",
-            r"\bvela\b", r"\bpannu\b", r"\bpodu\b"
-        ]
-        for p in prefixes:
-            t = re.sub(p, "", t)
-            
-        # 2. Remove time/date markers surgically
-        # Remove "at X pm", "at X:XX", "tomorrow", "today", etc.
-        t = re.sub(r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b", "", t)
-        t = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b", "", t)
-        t = re.sub(r"\bin\s+(?:\d+|a|an)\s+(?:minute|hour|day)s?\b", "", t)
-        t = re.sub(r"\b(tomorrow|today|tonight|next week|next monday|next tuesday|next wednesday|next thursday|next friday|next saturday|next sunday)\b", "", t)
-
-        # Handle bare-hour forms like "tomorrow 4" / "today 9" where hour has no am/pm.
-        if re.search(r"\b(tomorrow|today|tonight|next)\b", source_text):
-            t = re.sub(r"\b\d{1,2}(?::\d{2})?\b", "", t)
-        
-        # 3. Final cleanup
-        t = re.sub(r"\b(for|to|at|on|with|my|a|an|the)\b", "", t)
-        t = re.sub(r"\s+", " ", t).strip(" ,.-")
-        
-        # Bug fix: if "interview" became "interview pmm", it means "pm" wasn't removed correctly
-        # We specifically check for dangling 'pm' or 'am' at the end of words
-        t = re.sub(r"(\w+)(pm|am)\b", r"\1", t)
-        
-        return t or "Untitled"
-
-    def _extract_title_for_reminder(self, text_lower: str) -> str:
-        title = text_lower
-        title = re.sub(r"\b(remind me to|remind me|set reminder|add reminder|wake me up with an alarm|alarm)\b", "", title)
-        # Remove time patterns like "in 5 minutes", "at 5pm"
-        title = re.sub(r"\bin\s+\d+\s*(?:minute|minutes|hour|hours|day|days)\b", "", title)
-        title = re.sub(r"\bat\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b", "", title)
-        title = re.sub(r"\s+", " ", title).strip(" ,.-")
-        return title or "reminder"
-
-    def _extract_title_for_task(self, text_lower: str) -> str:
-        title = text_lower
-        # 1. Remove task command phrases
-        title = re.sub(r"\b(i have to|i need to|please|milo|hey|put that on my list|add to my list|add task|create task|new task|task|todo|to do|to-do|make it|set a task|set task|vela|panu|podu|next|previous|first|last)\b", "", title)
-        # 2. Remove specific date/time markers
-        title = re.sub(r"\bin\s+\d+\s*(?:minute|minutes|hour|hours|day|days)\b", "", title)
-        title = re.sub(r"\b(today|tomorrow|tonight)\b", "", title)
-        title = re.sub(r"\bon\s+\d{4}-\d{2}-\d{2}\b", "", title)
-        # Enhanced time removal (handles "5pm", "5:30", "at 5")
-        title = re.sub(r"\bat\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b", "", title)
-        title = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b", "", title)
-        # 3. Cleanup particles
-        title = re.sub(r"\b(a|an|the)\b", "", title)
-        title = re.sub(r"\b(to|for)\b", "", title, count=1)
-        title = re.sub(r"\b(urgent|asap|important|high priority|low priority|zaroori)\b", "", title)
-        title = re.sub(r"\s+", " ", title).strip(" ,.-")
-        return title or "untitled task"
-
-    def _extract_task_datetime(self, text_lower: str) -> str:
+    @staticmethod
+    def _when(t: str) -> When:
+        """Read the time, also when it is said in words ('at five pm')."""
         now = datetime.now()
+        when = parse_when(t, now)
+        spoken = parse_when(words_to_digits(t), now)
+        same = (when.status, when.moment) == (spoken.status, spoken.moment)
+        return when if same else spoken  # keep 'call one friend' as it was said
 
-        # Relative durations: "in 2 hours"
-        relative = self._extract_relative_datetime(text_lower)
-        if relative:
-            return relative
+    @staticmethod
+    def _trim(title: str, after_cut: bool = True) -> str:
+        """Remove the joining words left over at the ends of a title."""
+        title = re.sub(r"^(?:(?:for|to|about|that|of|and)\s+)+|^(?:for|to|about)$", "", title.strip())
+        if after_cut:
+            title = re.sub(r"(?:(?:^|\s+)(?:for|to|at|on|by|in|and))+$", "", title)
+        return title.strip(" -")
 
-        # Explicit date: "on 2026-03-01"
-        date_match = re.search(r"\bon\s*(\d{4}-\d{2}-\d{2})\b", text_lower)
-        # Flexible time match: "at 5", "at 5pm", "5:30pm", "at 5:30"
-        time_match = re.search(r"(?:at\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", text_lower)
-        if not time_match:
-            # Fallback for "at 5" without am/pm
-            time_match = re.search(r"\bat\s*(\d{1,2})(?::(\d{2}))?\b", text_lower)
-        if not time_match:
-            # Fallback for bare-hour with day marker: "tomorrow 4", "today 9"
-            time_match = re.search(r"\b(?:today|tomorrow|tonight)\s+(\d{1,2})(?::(\d{2}))?\b", text_lower)
+    def _task(self, raw_text: str, t: str, title: str = "") -> Dict[str, Any]:
+        when = self._when(t)
+        if not title:
+            title = TASK_LEAD_RE.sub("", when.rest).strip()
+            title = re.sub(r"\b(?:put|add) (?:this|that|it) (?:on|to) (?:my|the) list\b", "", title)
+            title = re.sub(r"\b(?:and )?make it urgent\b|^i (?:need|have) to\b", "", title)
+            title = self._trim(re.sub(r"\s+", " ", title), after_cut=when.rest != t)
+        urgent = re.search(r"\b(?:urgent|important|high priority|mukkiyam)\b", t)
+        entities: Dict[str, Any] = {"title": title, "priority": "high" if urgent else "medium"}
+        if when.status == "ok" and when.moment:
+            entities["date"] = when.moment.strftime("%Y-%m-%d %H:%M:%S")
+        elif when.status == "day" and when.moment:
+            entities["date"] = when.moment.strftime("%Y-%m-%d")
+        elif when.status != "none":
+            entities.update(self._time_question(when))
+        if when.status != "none" and REPEAT_RE.search(t):
+            entities["clarification_prompt"] = (
+                "I can't repeat tasks. Please say it again with one date and time.")
+            entities.pop("retry_text", None)
+        return self._result(raw_text, "create_task", 0.85, **entities)
 
-        if date_match:
-            date_str = date_match.group(1)
-            hour, minute = 9, 0
-            if time_match:
-                hour = int(time_match.group(1))
-                minute = int(time_match.group(2) or "0")
-                meridiem = time_match.group(3) if len(time_match.groups()) >= 3 else None
-                if meridiem == "pm" and hour < 12: hour += 12
-                if meridiem == "am" and hour == 12: hour = 0
-            try:
-                target = datetime.strptime(f"{date_str} {hour:02d}:{minute:02d}:00", "%Y-%m-%d %H:%M:%S")
-                return target.strftime('%Y-%m-%d %H:%M:%S')
-            except ValueError: return ""
+    def _reminder(self, raw_text: str, t: str, title: str = "") -> Dict[str, Any]:
+        when = self._when(t)
+        if not title:
+            found = REMIND_RE.search(when.rest)
+            if found:
+                title = self._trim(when.rest[found.end():]) or self._trim(when.rest[:found.start()])
+            else:
+                title = self._trim(when.rest)
+        entities: Dict[str, Any] = {"title": title or "Reminder"}
+        if REPEAT_RE.search(t):
+            entities["clarification_prompt"] = (
+                "I can only set one-time reminders. Please say it again with one date and time.")
+        elif when.status == "ok" and when.moment:
+            entities["date"] = when.moment.strftime("%Y-%m-%d %H:%M:%S")
+        elif when.status in ("none", "day"):
+            entities["missing_entity"] = "time"
+            entities["clarification_prompt"] = (
+                "What time should I remind you?" if when.status == "day" else
+                "When should I remind you? For example, say 'at 6 pm' or 'in 30 minutes'.")
+            entities["retry_text"] = f"{t} {{answer}}"
+        else:
+            entities.update(self._time_question(when))
+        return self._result(raw_text, "add_reminder", 0.88, **entities)
 
-        # Today/Tomorrow/Tonight
-        day_offset = 0
-        if "tomorrow" in text_lower: day_offset = 1
-        elif "today" in text_lower or "tonight" in text_lower: day_offset = 0
-        elif not time_match: return ""
+    @staticmethod
+    def _time_question(when: When) -> Dict[str, str]:
+        if when.status == "meridiem":
+            return {
+                "missing_entity": "meridiem",
+                "clarification_prompt": "Did you mean AM or PM for that time?",
+                "retry_text": when.retry,
+            }
+        return {"clarification_prompt": when.problem}
 
-        hour, minute = 9, 0
-        if time_match:
-            hour = int(time_match.group(1))
-            minute = int(time_match.group(2) or "0")
-            meridiem = time_match.group(3) if len(time_match.groups()) >= 3 else None
-            if meridiem == "pm" and hour < 12: hour += 12
-            if meridiem == "am" and hour == 12: hour = 0
-            if meridiem is None:
-                # Prefer evening interpretation for ambiguous spoken schedules like "tomorrow 4".
-                if 1 <= hour <= 7:
-                    hour += 12
-
-        target = (now + timedelta(days=day_offset)).replace(hour=hour, minute=minute, second=0, microsecond=0)
-        # If time passed today and no specific day mentioned, assume tomorrow
-        if day_offset == 0 and time_match and target <= now and "today" not in text_lower:
-            target += timedelta(days=1)
-
-        return target.strftime('%Y-%m-%d %H:%M:%S')
-
-    def _extract_relative_datetime(self, text_lower: str) -> str:
-        now = datetime.now()
-        if "one hour" in text_lower:
-            return (now + timedelta(hours=1)).strftime('%Y-%m-%d %H:%M:%S')
-
-        match = re.search(r"in\s+(\d+)\s+(minute|minutes|hour|hours|day|days)", text_lower)
-        if not match: return ""
-
-        value, unit = int(match.group(1)), match.group(2)
-        if "minute" in unit: target = now + timedelta(minutes=value)
-        elif "hour" in unit: target = now + timedelta(hours=value)
-        else: target = now + timedelta(days=value)
-        return target.strftime('%Y-%m-%d %H:%M:%S')
+    def _money(self, raw_text: str, t: str, intent: str) -> Dict[str, Any]:
+        amount, problem = parse_amount(words_to_digits(t))
+        entities: Dict[str, Any] = {"clarification_prompt": problem} if problem else {"amount": amount}
+        if intent == "add_expense":
+            entities["category"] = next(
+                (category for category, words in EXPENSE_CATEGORIES.items() if has_word(t, *words)), "other")
+        return self._result(raw_text, intent, 0.9, **entities)

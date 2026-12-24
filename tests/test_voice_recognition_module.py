@@ -26,13 +26,6 @@ for module_name in ("src.voice.voice_recognition_optimized", "voice.voice_recogn
 class TestVoiceRecognitionModule(unittest.TestCase):
     def _build_voice_instance_without_init(self):
         vr = VoiceRecognizer.__new__(VoiceRecognizer)
-        # Minimal attributes required by detect_command when __init__ is bypassed.
-        vr._command_items = tuple(VoiceRecognizer.COMMANDS.items())
-        vr._keyword_items = tuple(VoiceRecognizer.KEYWORD_COMMAND_MAP.items())
-        vr._command_first_tokens = tuple(
-            (phrase, cmd_id, phrase.split(" ", 1)[0])
-            for phrase, cmd_id in vr._command_items
-        )
         return vr
 
     def test_normalize_phonetic_task_and_time(self):
@@ -52,13 +45,6 @@ class TestVoiceRecognitionModule(unittest.TestCase):
         command = vr.detect_command("hello milo can you hear me")
         self.assertIsNotNone(command)
         self.assertEqual(command[0], "WAKE_WORD")
-
-    def test_parse_relative_reminder(self):
-        vr = self._build_voice_instance_without_init()
-        data = vr.parse_reminder_command("remind me to call mom in 5 minutes")
-        self.assertIsNotNone(data)
-        self.assertEqual(data["seconds"], 300)
-        self.assertIn("datetime", data)
 
 
 if __name__ == "__main__":

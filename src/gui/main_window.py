@@ -7,6 +7,7 @@ import os
 import warnings
 import datetime
 import threading
+import time
 
 # Suppress matplotlib layout and math warnings
 warnings.filterwarnings('ignore', category=UserWarning, module='matplotlib')
@@ -36,6 +37,7 @@ class VoiceCommandEmitter(QObject):
 
 from database.database import Database
 from assistant import MILOAssistant
+from nlp.command_values import meridiem_answer, strip_lead, time_answer
 from voice.voice_recognition_optimized import VoiceRecognizer
 from voice.text_to_speech import TextToSpeech
 from core.security import PinManager, capture_intruder
@@ -1041,11 +1043,11 @@ Time: {reminder.get('datetime', 'Now')}
                 
                 self.log_command(f"Reminder: {message}", f"Reminder triggered at {reminder.get('datetime')}", "system")
                 
-                cursor.execute(
-                    "UPDATE reminders SET status = 'completed' WHERE id = ?",
-                    (reminder.get('id'),)
-                )
-                self.db.conn.commit()
+                with self.db.conn as conn:
+                    conn.execute(
+                        "UPDATE reminders SET status = 'completed' WHERE id = ?",
+                        (reminder.get('id'),)
+                    )
             
             if reminders and self.reminders_tab:
                 self.reminders_tab.load_reminders()
@@ -1119,7 +1121,7 @@ Time: {reminder.get('datetime', 'Now')}
         if not text or not text.strip():
             return
 
-        if self._apply_pending_meridiem_clarification(text, source="voice"):
+        if self._answer_pending_question(text, source="voice"):
             return
         
         # Update UI immediately to show we heard something
@@ -1134,37 +1136,12 @@ Time: {reminder.get('datetime', 'Now')}
                 print(f"[Voice] Matched command: {command_id} ('{matched_phrase}') with confidence {confidence}%")  # Debug log
                 self.update_status(f"✅ Command: {matched_phrase} ({confidence:.0f}%)")
                 
-                if command_id == "ADD_TASK":
-                    # If spoken text already contains details, execute directly.
-                    response = self.assistant.process_command(text)
-                    response_data = response.get("data") or {}
-                    if response_data.get("requires_clarification"):
-                        prompt = response.get("message", "Did you mean AM or PM for that time?")
-                        self._pending_clarification = response_data
-                        self.message_area.setText(prompt)
-                        self.log_command(text, prompt, "voice")
-                        if self.tts:
-                            self.tts.speak(prompt, wait=False)
-                    elif response.get("intent") == "create_task" and response.get("success"):
-                        message = response.get("message", "Task added.")
-                        self.message_area.setText(message)
-                        self.tabs.setCurrentIndex(1)
-                        self.log_command(text, message, "voice")
-                        self.refresh_all()
-                    else:
-                        self.add_task_dialog()
-                        self.log_command(text, "Opening add task dialog", "voice")
-                elif command_id == "ADD_EXPENSE":
-                    response = self.assistant.process_command(text)
-                    if response.get("intent") == "add_expense" and response.get("success"):
-                        message = response.get("message", "Expense added.")
-                        self.message_area.setText(message)
-                        self.tabs.setCurrentIndex(2)
-                        self.log_command(text, message, "voice")
-                        self.refresh_all()
-                    else:
-                        self.add_transaction_dialog()
-                        self.log_command(text, "Opening add expense dialog", "voice")
+                if command_id == "ADD_TASK" and strip_lead(text) == matched_phrase:
+                    self.add_task_dialog()
+                    self.log_command(text, "Opening add task dialog", "voice")
+                elif command_id == "ADD_EXPENSE" and strip_lead(text) == matched_phrase:
+                    self.add_transaction_dialog()
+                    self.log_command(text, "Opening add expense dialog", "voice")
                 elif command_id == "CHECK_BALANCE":
                     self.show_balance_message()
                 elif command_id == "ADD_HABIT":
@@ -1173,18 +1150,6 @@ Time: {reminder.get('datetime', 'Now')}
                 elif command_id == "LOG_HABIT":
                     self.log_habit_dialog()
                     self.log_command(text, "Opening habit log dialog", "voice")
-                elif command_id == "REMIND_ME":
-                    reminder_info = self.voice_recognizer.parse_reminder_command(text)
-                    if reminder_info:
-                        response = self.reminders_tab.create_voice_reminder(reminder_info)
-                        self.message_area.setText(response)
-                        self.log_command(text, response, "voice")
-                        self.tabs.setCurrentIndex(4)
-                    else:
-                        response = "I didn't understand the reminder time. Please try: 'Remind me to call mom in 5 minutes'"
-                        self.message_area.setText(response)
-                        self.tts.speak(response, wait=False)
-                        self.log_command(text, response, "voice")
                 elif command_id == "REFRESH":
                     self.refresh_all()
                     self.update_status("✅ Refreshed")
@@ -1233,8 +1198,6 @@ Time: {reminder.get('datetime', 'Now')}
     
     def process_voice_text(self, text: str):
         """Process voice text through assistant"""
-        if self._apply_pending_meridiem_clarification(text, source="voice"):
-            return
 
         self.message_area.setText(f"Processing: {text}...")
         self._run_assistant_command_async(text, source="voice")
@@ -1255,14 +1218,12 @@ Time: {reminder.get('datetime', 'Now')}
         if not isinstance(response, dict):
             response = {}
 
-        response_data = response.get('data') or {}
+        response_data = response.get('data')
         message = response.get('message', 'Done')
         self.message_area.setText(message)
 
-        if response_data.get('requires_clarification'):
-            self._pending_clarification = response_data
-            if self.tts and source == "voice":
-                self.tts.speak(message, wait=False)
+        if isinstance(response_data, dict) and response_data.get('requires_clarification'):
+            self._pending_clarification = {**response_data, 'asked_at': time.monotonic()}
             self.log_command(text, message, source)
             return
 
@@ -1270,6 +1231,9 @@ Time: {reminder.get('datetime', 'Now')}
             print(f"[Assistant] Intent: {response.get('intent')}, Success: {response.get('success')}")
 
         self.log_command(text, message, source)
+        tab = {'create_task': 1, 'add_expense': 2, 'add_income': 2, 'add_reminder': 4}.get(response.get('intent', ''))
+        if source == "voice" and response.get('success') and tab:
+            self.tabs.setCurrentIndex(tab)
         self.refresh_all()
 
     def _handle_async_assistant_error(self, text: str, error: str, source: str):
@@ -1588,7 +1552,7 @@ Time: {reminder.get('datetime', 'Now')}
         if not text:
             return
 
-        if self._apply_pending_meridiem_clarification(text, source="text"):
+        if self._answer_pending_question(text, source="text"):
             self.input_field.clear()
             return
         
@@ -1596,76 +1560,50 @@ Time: {reminder.get('datetime', 'Now')}
         self.input_field.clear()
         self._run_assistant_command_async(text, source="text")
 
-    def _extract_meridiem_choice(self, text: str):
-        import re
-        normalized = (text or "").strip().lower()
-        if not normalized:
-            return None
-        if re.search(r"\b(a\.?m\.?)\b", normalized):
-            return "am"
-        if re.search(r"\b(p\.?m\.?)\b", normalized):
-            return "pm"
-        return None
-
-    def _apply_pending_meridiem_clarification(self, text: str, source: str = "voice") -> bool:
+    def _answer_pending_question(self, text: str, source: str) -> bool:
+        """Use the text as the answer to MILO's last question. Return False when it is a new command."""
         pending = self._pending_clarification
-        if not pending or pending.get("missing_entity") != "meridiem":
+        if not pending:
             return False
 
-        meridiem = self._extract_meridiem_choice(text)
-        if not meridiem:
-            prompt = "Please say just AM or PM so I can finish creating your task."
-            self.message_area.setText(prompt)
-            self.log_command(text, prompt, source)
-            if self.tts and source == "voice":
-                self.tts.speak(prompt, wait=False)
+        self._pending_clarification = None
+        answer = strip_lead(text)
+        if answer in ("no", "cancel", "stop", "never mind", "nevermind", "forget it"):
+            self._show_reply(text, "OK, cancelled. Nothing was changed.", source)
             return True
 
-        title = pending.get("title") or "Untitled Task"
-        priority = pending.get("priority", "medium")
-        due_date = pending.get("proposed_date")
+        missing = pending.get("missing_entity")
+        if missing == "confirm_delete":
+            # A 'yes' said much later is probably not about this question.
+            if answer not in ("yes", "yes delete it", "yes, delete it") or time.monotonic() - pending["asked_at"] > 60:
+                return False
+            try:
+                message = self.assistant.confirm_delete(pending["task_id"], pending["title"])["message"]
+            except Exception as e:
+                message = f"The task was not deleted: {e}"
+            self._show_reply(text, message, source)
+            self.refresh_all()
+            return True
 
-        try:
-            if due_date:
-                dt = datetime.datetime.strptime(due_date, "%Y-%m-%d %H:%M:%S")
-                hour = dt.hour
-                if meridiem == "am":
-                    if hour >= 12:
-                        hour -= 12
-                elif meridiem == "pm":
-                    if hour < 12:
-                        hour += 12
-                dt = dt.replace(hour=hour)
-                due_date = dt.strftime("%Y-%m-%d %H:%M:%S")
-
-            result = self.assistant.task_manager.create_task(
-                title=title,
-                due_date=due_date,
-                priority=priority,
-            )
-
-            if result.get("success"):
-                date_info = f" for {due_date}" if due_date else ""
-                message = f"OK, I've added '{title}'{date_info}."
-                self._pending_clarification = None
-                self.message_area.setText(message)
-                self.log_command(text, message, source)
-                if self.tts and source == "voice":
-                    self.tts.speak(message, wait=False)
-                self.refresh_all()
-            else:
-                message = result.get("message", "I couldn't create that task.")
-                self.message_area.setText(message)
-                self.log_command(text, message, source)
-                if self.tts and source == "voice":
-                    self.tts.speak(message, wait=False)
-        except Exception as e:
-            message = f"Unable to apply AM or PM clarification: {e}"
-            self.message_area.setText(message)
-            self.log_command(text, message, source)
-
+        if missing == "meridiem":
+            value = meridiem_answer(text, pending["retry_text"])
+            if not value:
+                self._pending_clarification = pending
+                self._show_reply(text, "Please say AM or PM, or say cancel.", source)
+                return True
+        else:
+            value = time_answer(text, datetime.datetime.now())
+            if not value:
+                return False
+        self._run_assistant_command_async(pending["retry_text"].replace("{answer}", value), source)
         return True
-    
+
+    def _show_reply(self, text: str, message: str, source: str):
+        self.message_area.setText(message)
+        self.log_command(text, message, source)
+        if self.tts and source == "voice":
+            self.tts.speak(message, wait=False)
+
     def refresh_all(self):
         """Refresh all data"""
         if getattr(self, '_is_closing', False):

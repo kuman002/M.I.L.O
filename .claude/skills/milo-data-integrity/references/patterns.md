@@ -1,13 +1,13 @@
 # Patterns from this codebase (commit 1ce6700)
 
 ## Amount validation
-Incorrect, `_validate_amount`: `amount < min` and `amount > max` are both False for NaN, so `nan` is stored and the balance becomes `nan`.
-Correct: reject unless `math.isfinite(amount)`. Validate, convert and pass on the converted value: today a string `"50"` is validated, stored, and then the success message formatting raises, so a saved row is reported as failed and users add it twice.
+Incorrect, `_validate_amount` before A2: `amount < min` and `amount > max` are both False for NaN, so `nan` is stored and the balance becomes `nan`.
+Correct: reject unless `math.isfinite(amount)`. Validate, convert and pass on the converted value: a string `"50"` was validated, stored, and then the success message formatting raised, so a saved row was reported as failed and users added it twice.
 Prefer integer paise for new money code. Binary floats accumulate error.
 
 ## Ignored results
-Incorrect, `FinancesTab.add_transaction` and `TasksTab.add_task`: the result is dropped, the field cleared and "added" spoken, even when nothing was saved.
-Correct, `HabitsTab.log_habit`: `if result.get('success'): ... else: QMessageBox.information(...)`.
+Incorrect, `FinancesTab.add_transaction` and `TasksTab.add_task` before A2: the result was dropped, the field cleared and "added" spoken, even when nothing was saved.
+Correct, both today: `if not result['success']: QMessageBox.warning(...); return`, before the field is cleared or anything is spoken. Tests: `test_dat01_*` in `tests/test_open_findings.py`.
 
 ## Encrypted columns
 Incorrect, `HabitManager.analyze_patterns`: `WHERE transaction_type = 'expense'` matches no rows. `search_transactions` has the same filter and also returns 0.0 for amounts, because `_decrypt_transaction` never decrypts `amount`.

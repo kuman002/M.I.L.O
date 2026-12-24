@@ -3,8 +3,10 @@ Database module for MILO - Managing Information & Lifestyle Optimizer
 Handles all database operations for tasks, finances, and habits
 """
 
+import math
 import sqlite3
 import os
+import threading
 from datetime import datetime
 from typing import List, Dict, Optional, Tuple
 
@@ -23,30 +25,42 @@ class Database:
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
         
         self.db_path = db_path
-        self.conn = sqlite3.connect(db_path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        
-        # Optimize SQLite for better performance
-        self.conn.execute("PRAGMA journal_mode=WAL")  # Write-Ahead Logging
-        self.conn.execute("PRAGMA synchronous=NORMAL")  # Balanced sync mode
-        self.conn.execute("PRAGMA cache_size=10000")  # Larger cache
-        self.conn.execute("PRAGMA temp_store=MEMORY")  # Use memory for temp
-        self.conn.execute("PRAGMA query_only=OFF")  # Allow writes
-        
-        # Enable foreign key constraints
-        self.conn.execute("PRAGMA foreign_keys=ON")
+        self._local = threading.local()
+        self._is_closed = False
         
         self.vault = DataVault()
 
         self.create_tables()
         self.migrate_schema()
         self.create_indexes()
-        self._is_closed = False
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """This thread's own connection, so one thread cannot commit or undo another thread's save.
+
+        Save with ``with db.conn as conn:``. It commits, or undoes everything if a step fails.
+        """
+        self._check_conn()
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+
+            # Optimize SQLite for better performance
+            conn.execute("PRAGMA journal_mode=WAL")  # Write-Ahead Logging
+            conn.execute("PRAGMA synchronous=NORMAL")  # Balanced sync mode
+            conn.execute("PRAGMA cache_size=10000")  # Larger cache
+            conn.execute("PRAGMA temp_store=MEMORY")  # Use memory for temp
+
+            # Enable foreign key constraints
+            conn.execute("PRAGMA foreign_keys=ON")
+            self._local.conn = conn
+        return conn
 
     @property
     def is_open(self) -> bool:
         """Check if database connection is open"""
-        return hasattr(self, 'conn') and self.conn is not None and not self._is_closed
+        return not self._is_closed
         
     def _check_conn(self):
         """Raise error if connection is closed"""
@@ -274,14 +288,11 @@ class Database:
     def add_task(self, title: str, description: str = "", due_date: str = None, 
                  priority: str = "medium", category: str = "general") -> int:
         """Add a new task"""
-        self._check_conn()
-        cursor = self.conn.cursor()
-        cursor.execute("""
-            INSERT INTO tasks (title, description, due_date, priority, category)
-            VALUES (?, ?, ?, ?, ?)
-        """, (title, description, due_date, priority, category))
-        self.conn.commit()
-        return cursor.lastrowid
+        with self.conn as conn:
+            return conn.execute("""
+                INSERT INTO tasks (title, description, due_date, priority, category)
+                VALUES (?, ?, ?, ?, ?)
+            """, (title, description, due_date, priority, category)).lastrowid
     
     def get_tasks(self, status: str = None) -> List[Dict]:
         """Get all tasks, optionally filtered by status"""
@@ -295,7 +306,6 @@ class Database:
     
     def update_task(self, task_id: int, **kwargs) -> bool:
         """Update a task"""
-        cursor = self.conn.cursor()
         allowed_fields = ['title', 'description', 'due_date', 'priority', 'status', 'completed_at', 'category']
         updates = []
         values = []
@@ -310,16 +320,13 @@ class Database:
         
         values.append(task_id)
         query = f"UPDATE tasks SET {', '.join(updates)} WHERE id = ?"
-        cursor.execute(query, values)
-        self.conn.commit()
-        return cursor.rowcount > 0
+        with self.conn as conn:
+            return conn.execute(query, values).rowcount > 0
     
     def delete_task(self, task_id: int) -> bool:
         """Delete a task"""
-        cursor = self.conn.cursor()
-        cursor.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-        self.conn.commit()
-        return cursor.rowcount > 0
+        with self.conn as conn:
+            return conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,)).rowcount > 0
     
     # Finance operations
     def add_transaction(self, transaction_type: str, category: str, 
@@ -329,13 +336,11 @@ class Database:
         enc_category = self.vault.encrypt(str(category)) if category else ""
         enc_amount = self.vault.encrypt(str(amount)) if amount is not None else ""
         enc_description = self.vault.encrypt(description) if description else ""
-        cursor = self.conn.cursor()
-        cursor.execute("""
-            INSERT INTO finances (transaction_type, category, amount, description)
-            VALUES (?, ?, ?, ?)
-        """, (enc_transaction_type, enc_category, enc_amount, enc_description))
-        self.conn.commit()
-        return cursor.lastrowid
+        with self.conn as conn:
+            return conn.execute("""
+                INSERT INTO finances (transaction_type, category, amount, description)
+                VALUES (?, ?, ?, ?)
+            """, (enc_transaction_type, enc_category, enc_amount, enc_description)).lastrowid
 
     def decrypt_text(self, cipher_text: str) -> str:
         """Decrypt encrypted text when possible"""
@@ -399,8 +404,6 @@ class Database:
     def _decrypt_amount(self, value) -> float:
         if value is None:
             return 0.0
-        if isinstance(value, (int, float)):
-            return float(value)
 
         text = str(value)
         try:
@@ -409,20 +412,27 @@ class Database:
             pass
 
         try:
-            return float(text)
+            amount = float(text)
         except (ValueError, TypeError):
             return 0.0
+        # Older versions could save NaN, and one such row made every total NaN.
+        return amount if math.isfinite(amount) else 0.0
     
     # Habit operations
     def add_habit(self, name: str, description: str = "", target_frequency: str = "daily", reminder_time: str = "20:00") -> int:
         """Add a new habit"""
-        cursor = self.conn.cursor()
-        cursor.execute("""
-            INSERT INTO habits (name, description, target_frequency, reminder_time)
-            VALUES (?, ?, ?, ?)
-        """, (name, description, target_frequency, reminder_time))
-        self.conn.commit()
-        return cursor.lastrowid
+        with self.conn as conn:
+            return conn.execute("""
+                INSERT INTO habits (name, description, target_frequency, reminder_time)
+                VALUES (?, ?, ?, ?)
+            """, (name, description, target_frequency, reminder_time)).lastrowid
+
+    def delete_habit(self, habit_id: int) -> None:
+        """Delete a habit and its log"""
+        with self.conn as conn:
+            # Remove habit logs first to satisfy FK constraint
+            conn.execute("DELETE FROM habit_logs WHERE habit_id = ?", (habit_id,))
+            conn.execute("DELETE FROM habits WHERE id = ?", (habit_id,))
     
     def get_habits(self) -> List[Dict]:
         """Get all habits"""
@@ -436,13 +446,11 @@ class Database:
         if date is None:
             date = datetime.now().strftime("%Y-%m-%d")
         
-        cursor = self.conn.cursor()
-        cursor.execute("""
-            INSERT INTO habit_logs (habit_id, date, notes)
-            VALUES (?, ?, ?)
-        """, (habit_id, date, notes))
-        self.conn.commit()
-        return cursor.lastrowid
+        with self.conn as conn:
+            return conn.execute("""
+                INSERT INTO habit_logs (habit_id, date, notes)
+                VALUES (?, ?, ?)
+            """, (habit_id, date, notes)).lastrowid
     
     def get_habit_stats(self, habit_id: int, days: int = 30) -> Dict:
         """Get habit completion statistics"""
@@ -459,12 +467,15 @@ class Database:
     # Activity logging for habit learning
     def log_activity(self, activity_type: str, activity_data: str = ""):
         """Log user activity for habit learning"""
-        cursor = self.conn.cursor()
-        cursor.execute("""
-            INSERT INTO user_activity (activity_type, activity_data)
-            VALUES (?, ?)
-        """, (activity_type, activity_data))
-        self.conn.commit()
+        try:
+            with self.conn as conn:
+                conn.execute("""
+                    INSERT INTO user_activity (activity_type, activity_data)
+                    VALUES (?, ?)
+                """, (activity_type, activity_data))
+        except sqlite3.Error as e:
+            # The user's record is already saved. Failing here would report it as not saved.
+            print(f"[Database] Activity not logged: {e}")
     
     def get_activity_patterns(self, activity_type: str, days: int = 7) -> List[Dict]:
         """Get activity patterns for habit learning"""
@@ -478,10 +489,8 @@ class Database:
         return [dict(row) for row in cursor.fetchall()]
     
     def close(self):
-        """Close database connection"""
-        if hasattr(self, 'conn') and self.conn:
-            try:
-                self.conn.close()
-            except Exception:
-                pass
+        """Close this thread's connection and refuse new ones. Other threads' close when they end."""
         self._is_closed = True
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()

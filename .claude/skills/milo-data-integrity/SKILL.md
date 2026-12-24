@@ -9,17 +9,17 @@ description: Reviews M.I.L.O.'s SQLite layer and the task, finance, habit and re
 Whether stored data is correct, complete and recoverable. Text parsing belongs to `milo-command-safety`, key storage to `milo-privacy-security`, dialog re-entrancy to `milo-qt-runtime`.
 
 ## Verified context
-- One `sqlite3` connection (`check_same_thread=False`) in `src/database/database.py`, used by the GUI thread and assistant worker threads. No lock, no rollback.
+- `Database.conn` is a property: each thread gets its own `sqlite3` connection. Save with `with db.conn as conn:`, which commits or undoes everything. A bare `execute` for a write leaves a transaction open and blocks other threads.
 - `migrate_schema` runs at each start, stores `SCHEMA_VERSION` in `user_version`, and rewrites every finance row through `_encrypt_existing_finances`.
 - Finance `transaction_type`, `category`, `amount` and `description` are Fernet ciphertext. SQL filters, sums and indexes on them cannot work; only `date` is queryable.
 - `reminders` is not in `create_tables`. It is created in `src/assistant.py` and `src/gui/reminders_tab.py`.
-- Managers cache for 300 s and must be invalidated after each write. GUI tabs sometimes write through `db` directly.
+- Managers cache for 300 s and must be invalidated after each write. `_invalidate_cache` replaces the dict so that a read running in another thread cannot store an old value. GUI tabs sometimes write through `db` directly.
 - The database path `data/milo.db` is relative to the working directory; the key path is relative to the source tree.
 
 ## Procedure
 1. For each write, name the owner: manager method, or raw SQL elsewhere (a finding, because validation and cache invalidation are skipped).
 2. Follow the result dict to the user. Managers report failure through `success: False` and do not raise.
-3. Check multi-statement writes commit or roll back together.
+3. Check each write, and every multi-statement write as a whole, is inside one `with db.conn as conn:`.
 4. For finance queries, confirm filtering happens after decryption. For money, confirm finite, positive and exact handling.
 5. For dates, label each value UTC or local. `CURRENT_TIMESTAMP` and `date('now')` are UTC; Python `datetime.now()` is local. Text comparison needs one format.
 6. For schema changes, raise `SCHEMA_VERSION` and require a backup with `scripts/backup.py`, a forward step and a tested restore. Test on a synthetic database that has old rows.

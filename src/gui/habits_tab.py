@@ -178,16 +178,7 @@ class HabitsTab(BaseTab):
         reply = QMessageBox.question(self, "Confirm", "Delete this habit?")
         if reply == QMessageBox.Yes:
             try:
-                # Remove habit logs first to satisfy FK constraint
-                self.assistant.habit_manager.db.conn.execute(
-                    "DELETE FROM habit_logs WHERE habit_id = ?",
-                    (habit_id,)
-                )
-                self.assistant.habit_manager.db.conn.execute(
-                    "DELETE FROM habits WHERE id = ?",
-                    (habit_id,)
-                )
-                self.assistant.habit_manager.db.conn.commit()
+                self.assistant.habit_manager.db.delete_habit(habit_id)
                 self.assistant.habit_manager._invalidate_cache()
                 self.load_habits()
                 self.refresh()

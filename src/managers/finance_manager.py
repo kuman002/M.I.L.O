@@ -6,6 +6,7 @@ Handles financial tracking and budget management with optimized performance
 from typing import List, Dict, Tuple, Optional
 from database.database import Database
 from datetime import datetime, timedelta
+import math
 import re
 
 
@@ -21,7 +22,7 @@ class FinanceManager:
 
     def _invalidate_cache(self):
         """Invalidate the finance cache"""
-        self._cache.clear()
+        self._cache = {}  # a new dict: a read still running in another thread keeps the old one
         self._last_cache_update = 0
 
     def _get_cached_data(self, cache_key: str, query_func, *args, **kwargs):
@@ -32,16 +33,19 @@ class FinanceManager:
         if current_time - self._last_cache_update > self._cache_timeout:
             self._invalidate_cache()
 
-        if cache_key not in self._cache:
-            self._cache[cache_key] = query_func(*args, **kwargs)
+        cache = self._cache
+        if cache_key not in cache:
+            cache[cache_key] = query_func(*args, **kwargs)
             self._last_cache_update = current_time
 
-        return self._cache[cache_key]
+        return cache[cache_key]
 
     def _validate_amount(self, amount: float, min_amount: float = 0.01) -> Tuple[bool, str]:
         """Validate transaction amount"""
         try:
             amount = float(amount)
+            if not math.isfinite(amount):
+                return False, "Amount must be a number"
             if amount < min_amount:
                 return False, f"Amount must be at least {min_amount}"
             if amount > 999999999.99:
@@ -111,6 +115,7 @@ class FinanceManager:
         description = self._validate_description(description)
 
         try:
+            amount = float(amount)
             transaction_id = self.db.add_transaction('expense', category.strip(), amount, description)
             self._invalidate_cache()  # Clear cache since we added a transaction
             self.db.log_activity('expense_added', f"{category}: {amount}")
@@ -141,6 +146,7 @@ class FinanceManager:
         description = self._validate_description(description)
 
         try:
+            amount = float(amount)
             transaction_id = self.db.add_transaction('income', category.strip(), amount, description)
             self._invalidate_cache()  # Clear cache since we added a transaction
             self.db.log_activity('income_added', f"{category}: {amount}")

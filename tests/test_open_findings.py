@@ -2,11 +2,13 @@
 
 Each test states the correct behaviour and is expected to fail. When a finding is fixed, its test
 passes, strict xfail reports that as a failure, and the finding's marker must be removed.
+The test stays as a normal test.
 Only AssertionError counts as the expected failure, so a broken test cannot hide here.
 
 Nothing real is used: temporary database and key, no microphone, speech, LLM, apps or .env file.
 """
 
+import sqlite3
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -60,7 +62,6 @@ def assistant(db, monkeypatch):
 # Commands
 
 
-@finding("CMD-01", "A3")
 @pytest.mark.parametrize(
     "phrase, amount",
     [
@@ -73,7 +74,6 @@ def test_cmd01_amounts_are_exact(parser, phrase, amount):
     assert parser.parse(phrase)["entities"].get("amount") == amount
 
 
-@finding("CMD-02", "A3")
 @pytest.mark.parametrize(
     "phrase, intent", [("add task finish this report", "create_task"), ("add expense 50 for shipping", "add_expense")]
 )
@@ -81,19 +81,16 @@ def test_cmd02_word_fragments_are_not_commands(parser, phrase, intent):
     assert parser.parse(phrase)["intent"] == intent
 
 
-@finding("CMD-03", "A3")
 @pytest.mark.parametrize("phrase, intent", [("complete task 1", "complete_task"), ("delete task 3", "delete_task")])
 def test_cmd03_complete_and_delete_do_not_create_tasks(parser, phrase, intent):
     assert parser.parse(phrase)["intent"] == intent
 
 
-@finding("CMD-04", "A3")
 def test_cmd04_clock_time_is_understood(parser):
     result = parser.parse("remind me at 6 pm to call mom")
     assert result["intent"] == "add_reminder" and "18:00" in str(result["entities"].get("date"))
 
 
-@finding("CMD-04", "A3")
 def test_cmd04_relative_time_is_understood(parser):
     expected = datetime.now() + timedelta(minutes=30)
     value = str(parser.parse("remind me to stretch in 30 minutes")["entities"].get("date"))
@@ -101,7 +98,6 @@ def test_cmd04_relative_time_is_understood(parser):
     assert any(value.replace("T", " ").startswith(moment) for moment in allowed), value
 
 
-@finding("CMD-05", "A3")
 def test_cmd05_reminder_without_a_date_asks_for_one(assistant, monkeypatch):
     reply = {"intent": "add_reminder", "entities": {"title": "call mom", "date": None}}
     monkeypatch.setattr(assistant.parser, "parse", lambda text: reply)
@@ -109,7 +105,6 @@ def test_cmd05_reminder_without_a_date_asks_for_one(assistant, monkeypatch):
     assert "when" in message or "what time" in message, message
 
 
-@finding("CMD-06", "A3")
 def test_cmd06_llm_reply_cannot_open_a_file_the_user_did_not_name(assistant):
     assistant.parser._llm_disabled = False
     assistant.parser.llm = MagicMock()
@@ -250,24 +245,95 @@ def test_qt01_one_reminder_opens_one_popup(window, qtbot, monkeypatch):
     assert len(popups) == 1
 
 
-@finding("DAT-01", "A2")
-@pytest.mark.parametrize("form", ["finance", "task"])
-def test_dat01_failed_save_is_not_announced_as_added(window, monkeypatch, form):
+# Fixed in A2. These stay here as normal tests because they need the window above.
+
+
+@pytest.fixture
+def forms(window, monkeypatch):
+    """The window, the message boxes it opened and what it said."""
     from PyQt5.QtWidgets import QMessageBox
 
-    warnings, said = [], []
+    boxes, said = [], []
     for name in ("warning", "critical", "information"):
-        monkeypatch.setattr(QMessageBox, name, lambda *args, **kwargs: warnings.append(args[1:3]))
+        monkeypatch.setattr(QMessageBox, name, lambda *args, **kwargs: boxes.append(args[1:3]))
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Yes)
     opened = window()
-    tab_type = {"finance": "FinancesTab", "task": "TasksTab"}[form]
-    tab = next(value for value in vars(opened).values() if type(value).__name__ == tab_type)
-    monkeypatch.setattr(tab, "speak", said.append)
-    if form == "finance":
-        tab.trans_amount.setText("-5")
-        tab.add_transaction()
-        assert opened.db.get_all_transactions() == []  # nothing was saved
-    else:
-        tab.task_title.setText("x" * 600)
-        tab.add_task()
-        assert opened.db.get_tasks() == []  # nothing was saved
-    assert warnings and not said, said
+    for tab in (opened.finances_tab, opened.tasks_tab, opened.habits_tab, opened.reminders_tab):
+        monkeypatch.setattr(tab, "speak", said.append)
+    return opened, boxes, said
+
+
+@pytest.mark.parametrize("amount", ["-5", "nan", "inf", "abc", ""])
+def test_dat01_refused_amount_is_shown_and_kept(forms, amount):
+    opened, boxes, said = forms
+    opened.finances_tab.trans_amount.setText(amount)
+    opened.finances_tab.add_transaction()
+    assert opened.db.get_all_transactions() == []
+    assert len(boxes) == 1 and not said, said
+    assert opened.finances_tab.trans_amount.text() == amount
+
+
+def test_dat01_refused_task_is_shown_and_kept(forms):
+    opened, boxes, said = forms
+    opened.tasks_tab.task_title.setText("x" * 600)
+    opened.tasks_tab.add_task()
+    assert opened.db.get_tasks() == []
+    assert len(boxes) == 1 and not said, said
+    assert opened.tasks_tab.task_title.text() == "x" * 600
+
+
+@pytest.mark.parametrize("form", ["finance", "task", "habit", "reminder"])
+def test_dat01_database_error_is_shown_and_the_input_kept(forms, form):
+    opened, boxes, said = forms
+    tab, field, save, table = {
+        "finance": (opened.finances_tab, "trans_amount", "add_transaction", "finances"),
+        "task": (opened.tasks_tab, "task_title", "add_task", "tasks"),
+        "habit": (opened.habits_tab, "habit_name", "add_habit", "habits"),
+        "reminder": (opened.reminders_tab, "reminder_text", "add_reminder", "reminders"),
+    }[form]
+    opened.db.conn.execute(
+        f"CREATE TRIGGER stop BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'synthetic error'); END"
+    )
+    getattr(tab, field).setText("12")
+    getattr(tab, save)()
+    assert len(boxes) == 1 and not said, said
+    assert getattr(tab, field).text() == "12"
+
+    opened.db.conn.execute("DROP TRIGGER stop")
+    getattr(tab, save)()
+    assert len(boxes) == 1 and len(said) == 1
+    assert getattr(tab, field).text() == ""
+
+
+def test_dat01_refused_task_edit_reopens_with_the_typed_title(forms, monkeypatch):
+    from PyQt5.QtWidgets import QDialog, QLineEdit
+
+    opened, boxes, said = forms
+    manager = opened.assistant.task_manager
+    manager.create_task("old title", priority="urgent")
+    real_lookup, shown = manager.get_task_by_id, []
+
+    def lookup(task_id):
+        if len(shown) == 3:
+            raise sqlite3.OperationalError("synthetic disk error")
+        return real_lookup(task_id)
+
+    monkeypatch.setattr(manager, "get_task_by_id", lookup)
+
+    def user(dialog):
+        title = dialog.findChild(QLineEdit)
+        shown.append(title.text())
+        title.setText(["", "   ", "new title", "new title"][len(shown) - 1])
+        return QDialog.Accepted
+
+    monkeypatch.setattr(QDialog, "exec_", user)
+    opened.tasks_tab.edit_task(opened.db.get_tasks()[0])
+    assert shown == ["old title", "", "   ", "new title"]
+    assert len(boxes) == 3 and said == ["Task updated"]
+    assert [(t["title"], t["priority"]) for t in opened.db.get_tasks()] == [("new title", "urgent")]
+
+
+def test_dat01_deleting_a_task_that_is_gone_is_not_announced_as_deleted(forms):
+    opened, boxes, said = forms
+    opened.tasks_tab.delete_task({"id": 999, "title": "gone"})
+    assert len(boxes) == 1 and not said

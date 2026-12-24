@@ -1,7 +1,7 @@
 # Golden phrases
-"Actual" was observed at commit 1ce6700 by running the rule parser, and confirmed with the real `dateparser` 1.5.1 and scikit-learn 1.9.1. Update it when behaviour is fixed.
+All of these pass since phase A3, by rule and by voice. They are tests in `tests/test_commands.py`, which holds the full list. "Before A3" shows how each one failed, to help recognise the same mistake again. Add new phrases to the test file, not here.
 
-| Phrase | Expected | Actual at 1ce6700 |
+| Phrase | Expected | Before A3 |
 |---|---|---|
 | spent 12.50 on lunch | add_expense 12.50 | 12.0 |
 | spent 1,500 rupees on rent | add_expense 1500 | 1.0 |
@@ -25,11 +25,11 @@
 | list tasks | list_tasks | correct |
 
 ## Voice router (`detect_command`)
-| Phrase | Expected | Actual |
+| Phrase | Expected | Before A3 |
 |---|---|---|
 | i need to research my thesis | none | GOOGLE_SEARCH |
 | we should go back home | none | PREV_SLIDE |
 | it is a multitasking day | none | ADD_TASK |
 | my colleague spent the weekend in goa | none | ADD_EXPENSE |
 | delete task 3 | delete, confirmed | ADD_TASK |
-| remind me tomorrow at 9 am (`parse_reminder_command`) | tomorrow 09:00 | the next 09:00, which can be today |
+| remind me tomorrow at 9 am (voice) | tomorrow 09:00 | the next 09:00, which can be today |

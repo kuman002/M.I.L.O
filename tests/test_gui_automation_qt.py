@@ -40,9 +40,6 @@ class _FakeVoiceRecognizer:
     def detect_command(self, _text):
         return None
 
-    def parse_reminder_command(self, _text):
-        return None
-
     def calibrate_noise(self, duration=2.0):
         return True
 

@@ -12,8 +12,12 @@ Covers text -> intent -> entities -> authorization -> action. Not covered: audio
 
 ## Verified context
 - Typed text: `src/gui/main_window.py` `process_input` -> worker thread -> `MILOAssistant.process_command` in `src/assistant.py`.
-- Voice: `VoiceRecognizer.detect_command` in `src/voice/voice_recognition_optimized.py` routes first (substring match), then `handle_voice_command` either acts directly or calls `process_command`. The same words can therefore behave differently by voice and by text.
-- `NLPParser.parse` in `src/nlp/nlp_parser.py` uses Ollama, else `_fallback_parse`. After one LLM exception `_llm_disabled` stays set until restart.
+- Voice: `VoiceRecognizer.detect_command` in `src/voice/voice_recognition_optimized.py` returns a command only when the sentence is that command. Tasks, expenses, reminders and everything unmatched then go through the same `process_command` as typed text.
+- `src/nlp/command_values.py` is the only place that reads amounts and times. It returns a value or a question, never a guess. Do not add a second parser.
+- `NLPParser.parse` in `src/nlp/nlp_parser.py` tries the rules first and asks Ollama only when they return `chitchat`. A reply may choose an intent from `LLM_INTENTS` and a title; amounts, times and app names come from the user's text. A malformed reply affects one call. A connection error sets `_llm_disabled` until restart.
+- A question is an entity `clarification_prompt`. With `retry_text`, `MainWindow._answer_pending_question` puts the answer in place of `{answer}` and runs the command again.
+- Expenses and income have no date field: they are saved with today's date, and `process_command` says so when the user names another day.
+- Deletes: the number is the database id shown by `list tasks`. `process_command` only asks; `MILOAssistant.confirm_delete` deletes after a whole-sentence "yes" within 60 seconds, if the title is unchanged.
 - `process_command` handles more intents than either parser route can produce. Check reachability before rating a handler.
 - Sinks: `os.startfile` and `subprocess.Popen` in `src/managers/app_launcher.py`; keystrokes and clicks in `src/automation/rpa_service.py` and `src/automation/computer_use.py`.
 
@@ -26,7 +30,7 @@ Covers text -> intent -> entities -> authorization -> action. Not covered: audio
 
 ## Security and performance
 - Email content does not reach the LLM today. If a change feeds email, OCR text or web content to it, treat that as indirect prompt injection and raise the review level.
-- `llm.invoke` has no timeout, and voice ADD_TASK / ADD_EXPENSE call `process_command` on the GUI thread.
+- `llm.invoke` has no timeout.
 
 ## Severity
 - Critical: untrusted content or bystander speech can delete data, open files or run commands without confirmation.

@@ -22,7 +22,7 @@ class TaskManager:
 
     def _invalidate_cache(self):
         """Invalidate the task cache"""
-        self._task_cache.clear()
+        self._task_cache = {}  # a new dict: a read still running in another thread keeps the old one
         self._last_cache_update = 0
 
     def _get_cached_tasks(self, cache_key: str, query_func, *args, **kwargs):
@@ -33,11 +33,12 @@ class TaskManager:
         if current_time - self._last_cache_update > self._cache_timeout:
             self._invalidate_cache()
 
-        if cache_key not in self._task_cache:
-            self._task_cache[cache_key] = query_func(*args, **kwargs)
+        cache = self._task_cache
+        if cache_key not in cache:
+            cache[cache_key] = query_func(*args, **kwargs)
             self._last_cache_update = current_time
 
-        return self._task_cache[cache_key]
+        return cache[cache_key]
 
     def _validate_task_data(self, title: str, priority: str = "medium", due_date: str = None) -> Tuple[bool, str]:
         """Validate task input data"""
@@ -576,20 +577,14 @@ class TaskManager:
 
     def clear_completed_tasks(self, days_old: int = None) -> Dict:
         """Clear old completed tasks"""
-        cursor = self.db.conn.cursor()
-
         if days_old:
             cutoff_date = (datetime.now() - timedelta(days=days_old)).strftime('%Y-%m-%d')
-            cursor.execute("""
-                DELETE FROM tasks
-                WHERE status = 'completed'
-                AND completed_at < ?
-            """, (cutoff_date,))
+            query, values = "DELETE FROM tasks WHERE status = 'completed' AND completed_at < ?", [cutoff_date]
         else:
-            cursor.execute("DELETE FROM tasks WHERE status = 'completed'")
+            query, values = "DELETE FROM tasks WHERE status = 'completed'", []
 
-        deleted_count = cursor.rowcount
-        self.db.conn.commit()
+        with self.db.conn as conn:
+            deleted_count = conn.execute(query, values).rowcount
 
         if deleted_count > 0:
             self._invalidate_cache()

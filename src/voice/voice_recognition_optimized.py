@@ -4,7 +4,6 @@ Optimized for Indian-English command recognition, aggressive anti-hallucination,
 and sub-second RAM-based transcription.
 """
 
-import datetime
 import os
 import re
 import sys
@@ -17,6 +16,8 @@ import numpy as np
 import speech_recognition as sr
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from nlp.command_values import WAKE_RE, strip_lead
 
 try:
     from rapidfuzz import fuzz
@@ -80,12 +81,6 @@ _SAFE_SHORT_WORDS: frozenset[str] = frozenset({"hi", "no", "yes", "go", "do", "n
 _FILLER_RE = re.compile(r"^(ha|ah|uh|um)+$")
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7F]+")
 
-# Relative time: "in 5 minutes", "3 hours"
-_REL_TIME_RE = re.compile(r"(?:in\s+)?(\d+)\s*(second|seconds|minute|minutes|hour|hours|day|days)\b")
-# Absolute time: "at 3:30 pm"
-_ABS_TIME_RE = re.compile(r"\bat\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b")
-_REMINDER_STRIP_RE = re.compile(r"\b(remind me|set reminder|add reminder)\b")
-
 
 class VoiceRecognizer:
     SAMPLE_RATE = 16000
@@ -96,26 +91,16 @@ class VoiceRecognizer:
         "google", "search", "browser", "refresh", "milo", "rupees", "inr", "kharcha",
     ]
 
-    KEYWORD_COMMAND_MAP: dict[str, str] = {
-        "task":    "ADD_TASK",
-        "expense": "ADD_EXPENSE",
-        "reminder":"REMIND_ME",
-        "slide":   "NEXT_SLIDE",
-        "balance": "CHECK_BALANCE",
-        "google":  "GOOGLE_SEARCH",
-    }
-
     COMMANDS: dict[str, str] = {
         "task add": "ADD_TASK",       "add task": "ADD_TASK",
         "create task": "ADD_TASK",    "add to do": "ADD_TASK",
         "to do add": "ADD_TASK",      "new task": "ADD_TASK",
         "expense add": "ADD_EXPENSE", "add expense": "ADD_EXPENSE",
-        "log expense": "ADD_EXPENSE", "spent": "ADD_EXPENSE",
+        "log expense": "ADD_EXPENSE",
         "add spending": "ADD_EXPENSE", "add kharcha": "ADD_EXPENSE",
         "log kharcha": "ADD_EXPENSE", "log spending": "ADD_EXPENSE",
         "reminder put": "REMIND_ME",  "set reminder": "REMIND_ME",
         "add reminder": "REMIND_ME",  "remind me": "REMIND_ME",
-        "remind me at": "REMIND_ME",  "remind me in": "REMIND_ME",
         "next slide": "NEXT_SLIDE",   "move next slide": "NEXT_SLIDE",
         "move forward": "NEXT_SLIDE", "slide next": "NEXT_SLIDE",
         "previous slide": "PREV_SLIDE", "go previous slide": "PREV_SLIDE",
@@ -127,9 +112,9 @@ class VoiceRecognizer:
         "search google": "GOOGLE_SEARCH", "search": "GOOGLE_SEARCH",
         "open browser": "OPEN_BROWSER", "close window": "CLOSE_WINDOW",
         "shutdown": "SHUTDOWN",         "refresh": "REFRESH",
-        "hey milo": "WAKE_WORD",        "hello milo": "WAKE_WORD",
-        "hi milo": "WAKE_WORD",         "milo": "WAKE_WORD",
     }
+    # These may be followed by details. All others must be the whole sentence.
+    COMMANDS_WITH_DETAILS = frozenset({"ADD_TASK", "ADD_EXPENSE", "REMIND_ME", "GOOGLE_SEARCH"})
 
     MODEL_ALIASES: dict[str, str] = {
         "tiny":      "Systran/faster-whisper-tiny",
@@ -179,12 +164,6 @@ class VoiceRecognizer:
             "Currency words: rupees, INR."
         )
         self._hotwords_csv = ", ".join(self.HOTWORDS)
-        self._command_items = tuple(self.COMMANDS.items())
-        self._keyword_items = tuple(self.KEYWORD_COMMAND_MAP.items())
-        self._command_first_tokens = tuple(
-            (phrase, cmd_id, phrase.split(" ", 1)[0]) for phrase, cmd_id in self._command_items
-        )
-
         # Listening sensitivity/duration tuning (override with env vars if needed)
         self.listen_phrase_time_limit = float(os.getenv("MILO_LISTEN_PHRASE_LIMIT", "10.0"))
         self.listen_timeout_bg = float(os.getenv("MILO_LISTEN_TIMEOUT_BG", "1.8"))
@@ -399,87 +378,25 @@ class VoiceRecognizer:
     # ------------------------------------------------------------------
 
     def detect_command(self, text: str) -> Optional[Tuple[str, str, float]]:
-        t = text.lower()
-        if not t:
-            return None
+        """Return a command only when the sentence is that command, not when it mentions the words."""
+        core = re.sub(r"\s+", " ", re.sub(r"[^\w\s']", " ", strip_lead(text))).strip()
 
-        # 1. Exact substring match
-        for phrase, cmd_id in self._command_items:
-            if phrase in t:
+        for phrase, cmd_id in self.COMMANDS.items():
+            if core == phrase or (cmd_id in self.COMMANDS_WITH_DETAILS and core.startswith(phrase + " ")):
                 return (cmd_id, phrase, 100.0)
+        slide = re.sub(r"^(?:go |move )?(?:to )?(?:the )?(?=(?:next|previous) slide$)", "", core)
+        if slide in self.COMMANDS:
+            return (self.COMMANDS[slide], slide, 100.0)
 
-        # 2. Keyword shortcut
-        for keyword, cmd_id in self._keyword_items:
-            if keyword in t:
-                return (cmd_id, keyword, 85.0)
+        # A misheard command, compared as a whole sentence
+        if RAPIDFUZZ_AVAILABLE and core:
+            phrase = max(self.COMMANDS, key=lambda known: fuzz.ratio(known, core))
+            score = float(fuzz.ratio(phrase, core))
+            if score >= 88.0:
+                return (self.COMMANDS[phrase], phrase, score)
 
-        # 3. Fuzzy fallback
-        if RAPIDFUZZ_AVAILABLE:
-            tokens = set(t.split())
-            best_score = 0.0
-            best_match: Optional[Tuple[str, str, float]] = None
-            for phrase, cmd_id, first_token in self._command_first_tokens:
-                if first_token not in tokens and len(phrase) > 6:
-                    continue
-                score = float(fuzz.partial_ratio(phrase, t))
-                if score > best_score:
-                    best_score = score
-                    best_match = (cmd_id, phrase, score)
-                    if score >= 99.0:
-                        break
-            if best_score > 85.0 and best_match:
-                return best_match
-
-        return None
-
-    # ------------------------------------------------------------------
-    # Reminder parsing
-    # ------------------------------------------------------------------
-
-    def parse_reminder_command(self, text: str) -> Optional[Dict[str, Any]]:
-        text_lower = (text or "").strip().lower()
-        if not text_lower:
-            return None
-
-        now = datetime.datetime.now()
-
-        # --- Relative time ---
-        rel = _REL_TIME_RE.search(text_lower)
-        if rel:
-            amount = int(rel.group(1))
-            unit   = rel.group(2)
-            if   "second" in unit: seconds = amount
-            elif "minute" in unit: seconds = amount * 60
-            elif "hour"   in unit: seconds = amount * 3600
-            else:                  seconds = amount * 86400
-
-            target_time  = now + datetime.timedelta(seconds=seconds)
-            message = _build_reminder_message(text_lower, rel.group(0))
-            return {"message": message, "datetime": target_time.strftime("%Y-%m-%d %H:%M"), "seconds": seconds}
-
-        # --- Absolute time ---
-        abs_m = _ABS_TIME_RE.search(text_lower)
-        if abs_m:
-            hour     = int(abs_m.group(1))
-            minute   = int(abs_m.group(2) or "0")
-            meridiem = abs_m.group(3)
-
-            if meridiem == "pm" and hour < 12:
-                hour += 12
-            elif meridiem == "am" and hour == 12:
-                hour = 0
-
-            if hour > 23 or minute > 59:
-                return None
-
-            target_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if target_time <= now:
-                target_time += datetime.timedelta(days=1)
-
-            seconds = max(1, int((target_time - now).total_seconds()))
-            message = _build_reminder_message(text_lower, "")
-            return {"message": message, "datetime": target_time.strftime("%Y-%m-%d %H:%M"), "seconds": seconds}
-
+        if WAKE_RE.match(text.strip()):
+            return ("WAKE_WORD", "milo", 100.0)
         return None
 
     # ------------------------------------------------------------------
@@ -853,14 +770,6 @@ def _normalize_indian_english_cached(text: str) -> str:
     for pattern, replacement in _INDIAN_ENGLISH_REGEX_MAP:
         normalized = pattern.sub(replacement, normalized)
     return normalized.strip()
-
-
-def _build_reminder_message(text_lower: str, relative_fragment: str) -> str:
-    msg = _REMINDER_STRIP_RE.sub("", text_lower).strip(" ,.")
-    msg = re.sub(r"\bto\b", "", msg, count=1).strip(" ,.")
-    if relative_fragment:
-        msg = msg.replace(relative_fragment, "").strip(" ,.")
-    return msg or "reminder"
 
 
 def _check_microphone() -> bool:

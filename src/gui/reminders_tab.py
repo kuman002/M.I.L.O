@@ -110,12 +110,11 @@ class RemindersTab(BaseTab):
             datetime_str = f"{date} {time}"
             
             # Store reminder in database
-            cursor = self.assistant.db.conn.cursor()
-            cursor.execute(
-                "INSERT INTO reminders (message, datetime, status) VALUES (?, ?, ?)",
-                (message, datetime_str, 'pending')
-            )
-            self.assistant.db.conn.commit()
+            with self.assistant.db.conn as conn:
+                conn.execute(
+                    "INSERT INTO reminders (message, datetime, status) VALUES (?, ?, ?)",
+                    (message, datetime_str, 'pending')
+                )
             
             self.reminder_text.clear()
             self.load_reminders()
@@ -202,50 +201,11 @@ class RemindersTab(BaseTab):
         reply = QMessageBox.question(self, "Confirm", "Delete this reminder?")
         if reply == QMessageBox.Yes:
             try:
-                cursor = self.assistant.db.conn.cursor()
-                cursor.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
-                self.assistant.db.conn.commit()
+                with self.assistant.db.conn as conn:
+                    conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
                 self.load_reminders()
             except Exception as e:
                 QMessageBox.critical(self, "Error", str(e))
-    
-    def create_voice_reminder(self, reminder_info: dict):
-        """Create reminder from voice command"""
-        try:
-            message = reminder_info.get('message', 'Reminder')
-            datetime_str = reminder_info.get('datetime', '')
-            seconds = reminder_info.get('seconds', 0)
-            
-            # Store reminder in database
-            cursor = self.assistant.db.conn.cursor()
-            cursor.execute(
-                "INSERT INTO reminders (message, datetime, status) VALUES (?, ?, ?)",
-                (message, datetime_str, 'pending')
-            )
-            self.assistant.db.conn.commit()
-            
-            # Calculate friendly time description
-            if seconds < 60:
-                time_desc = f"{seconds} seconds"
-            elif seconds < 3600:
-                minutes = seconds // 60
-                time_desc = f"{minutes} minute{'s' if minutes > 1 else ''}"
-            else:
-                hours = seconds // 3600
-                time_desc = f"{hours} hour{'s' if hours > 1 else ''}"
-            
-            # Provide feedback
-            response = f"✅ Reminder set! I'll remind you to {message} in {time_desc}."
-            self.speak(response)
-            
-            # Reload reminders
-            self.load_reminders()
-            
-            return response
-        except Exception as e:
-            error_msg = f"Error setting reminder: {str(e)}"
-            print(f"[Reminders] {error_msg}")
-            return error_msg
     
     def refresh(self):
         """Refresh reminders data"""
