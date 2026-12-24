@@ -13,7 +13,7 @@ from typing import List, Dict, Optional, Tuple
 from core.security import DataVault
 
 # Raise this with every change to the tables. scripts/backup.py refuses backups from a newer version.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class Database:
@@ -95,9 +95,29 @@ class Database:
         self._encrypt_existing_finances()
 
         if cursor.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
-            cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            self.conn.commit()
+            if self._remove_readable_finance_copies():
+                cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
         self.conn.commit()
+
+    def _remove_readable_finance_copies(self) -> bool:
+        """Version 1 also wrote the category and amount to the activity log. Return True when they are gone.
+
+        Blanking the rows is not enough: SQLite keeps old content in unused pages and in the -wal file.
+        """
+        try:
+            with self.conn as conn:
+                conn.execute(
+                    "UPDATE user_activity SET activity_data = '' WHERE activity_type IN ('expense_added', 'income_added')"
+                )
+            self.conn.execute("VACUUM")
+            busy = self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        except sqlite3.Error as e:
+            busy = e
+        if busy:
+            print(f"[Database] Old readable finance copies are not fully removed yet. MILO tries again at the next start. ({busy})")
+        return not busy
 
     def _is_encrypted(self, value) -> bool:
         if not isinstance(value, str):

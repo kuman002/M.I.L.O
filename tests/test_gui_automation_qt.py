@@ -53,8 +53,6 @@ class _FakeVoiceRecognizer:
 def _build_window(monkeypatch):
     monkeypatch.setattr(main_window_module, "VoiceRecognizer", _FakeVoiceRecognizer)
     monkeypatch.setattr(main_window_module.MainWindow, "_ensure_pin", lambda self: True)
-    monkeypatch.setattr(main_window_module.MainWindow, "_apply_blur", lambda self: None)
-    monkeypatch.setattr(main_window_module.MainWindow, "_remove_blur", lambda self: None)
     monkeypatch.setattr(main_window_module.MainWindow, "prompt_voice_enrollment_if_needed", lambda self: None)
 
     win = main_window_module.MainWindow()

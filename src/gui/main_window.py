@@ -16,10 +16,10 @@ warnings.filterwarnings('ignore', category=RuntimeWarning, module='matplotlib')
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QLineEdit, QTextEdit, QTabWidget,
-    QMessageBox, QFrame, QInputDialog, QGraphicsBlurEffect, QStyle,
+    QMessageBox, QFrame, QInputDialog, QStyle,
     QProgressDialog, QApplication
 )
-from PyQt5.QtCore import QTimer, pyqtSignal, QObject
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QObject
 from PyQt5.QtGui import QFont, QIcon
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -67,7 +67,6 @@ class MainWindow(QMainWindow):
                 try:
                     icon = QIcon(icon_path)
                     self.setWindowIcon(icon)
-                    from PyQt5.QtWidgets import QApplication
                     QApplication.setWindowIcon(icon)
                     print(f"[GUI] Icon loaded: {icon_file} (window + taskbar)")
                     icon_set = True
@@ -81,6 +80,26 @@ class MainWindow(QMainWindow):
         # Initialize PIN manager
         self.pin_manager = PinManager()
         
+        self._is_closing = False
+        self._alert_open = False
+        self.db = self.tts = self.voice_recognizer = None  # closeEvent runs without them when the PIN is refused
+
+        # Apply styling
+        self._dark_theme = True
+        self.setStyleSheet(self.get_styles())
+
+        # Ask for the PIN before anything personal is opened, shown or spoken.
+        locked = QLabel("🔒 MILO is locked")
+        locked.setAlignment(Qt.AlignCenter)
+        self.setCentralWidget(locked)
+        self.showMaximized()
+        QApplication.processEvents()  # Ensure window is rendered before PIN dialog
+        if not self._ensure_pin():
+            self.close()
+            return
+        locked.setText("Loading MILO...")
+        locked.repaint()
+
         # Initialize core
         self.db = Database()
         self.tts = TextToSpeech()
@@ -100,31 +119,15 @@ class MainWindow(QMainWindow):
         self.is_listening = False
         self._pending_clarification = None
         
-        # Apply styling
-        self._dark_theme = True
-        self.setStyleSheet(self.get_styles())
-        
         # Build UI
         self.setup_ui()
 
         # Timers
-        self._is_closing = False
         self.refresh_timer = QTimer()
         self.refresh_timer.timeout.connect(self.refresh_all)
         self.refresh_timer.start(30000)
         
-        # Show window with blur effect and authenticate
-        self.showMaximized()
-        self._apply_blur()
-        QApplication.processEvents()  # Ensure window is rendered before PIN dialog
-
-        # PIN check with blurred background
-        if not self._ensure_pin():
-            self.close()
-            return
-
         self.authenticated = True
-        self._remove_blur()
 
         # Prompt user to enroll voice profile after successful unlock
         QTimer.singleShot(700, self.prompt_voice_enrollment_if_needed)
@@ -1002,8 +1005,18 @@ QPushButton#themeToggleBtn:hover {
         
         return footer
     
+    def _show_alert(self, title: str, text: str):
+        """Show a popup. The refresh timer keeps running meanwhile and must not open another one."""
+        self._alert_open = True
+        try:
+            QMessageBox.information(self, title, text)
+        finally:
+            self._alert_open = False
+
     def check_reminders(self):
         """Check for due reminders"""
+        if self._alert_open:
+            return
         try:
             import datetime
             now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -1032,8 +1045,14 @@ Time: {reminder.get('datetime', 'Now')}
                 """.strip()
                 
                 self.message_area.setText(reminder_text)
-                QMessageBox.information(self, "⏰ REMINDER", reminder_text)
-                
+                self._show_alert("⏰ REMINDER", reminder_text)
+
+                with self.db.conn as conn:
+                    conn.execute(
+                        "UPDATE reminders SET status = 'completed' WHERE id = ?",
+                        (reminder.get('id'),)
+                    )
+
                 try:
                     spoken_message = f"Reminder: {message}"
                     if self.tts:
@@ -1042,12 +1061,6 @@ Time: {reminder.get('datetime', 'Now')}
                     print(f"[Reminders] TTS Error: {tts_error}")
                 
                 self.log_command(f"Reminder: {message}", f"Reminder triggered at {reminder.get('datetime')}", "system")
-                
-                with self.db.conn as conn:
-                    conn.execute(
-                        "UPDATE reminders SET status = 'completed' WHERE id = ?",
-                        (reminder.get('id'),)
-                    )
             
             if reminders and self.reminders_tab:
                 self.reminders_tab.load_reminders()
@@ -1477,22 +1490,6 @@ Time: {reminder.get('datetime', 'Now')}
         pin, ok = QInputDialog.getText(self, title, label, QLineEdit.Password)
         return pin if ok else None
     
-    def _apply_blur(self):
-        """Apply blur effect to the central widget"""
-        try:
-            blur_effect = QGraphicsBlurEffect()
-            blur_effect.setBlurRadius(15)
-            self.centralWidget().setGraphicsEffect(blur_effect)
-        except Exception as e:
-            print(f"[GUI] Failed to apply blur: {e}")
-    
-    def _remove_blur(self):
-        """Remove blur effect from the central widget"""
-        try:
-            self.centralWidget().setGraphicsEffect(None)
-        except Exception as e:
-            print(f"[GUI] Failed to remove blur: {e}")
-
     def _is_valid_pin(self, pin: str) -> bool:
         return pin.isdigit() and 4 <= len(pin) <= 10
     
@@ -1627,6 +1624,8 @@ Time: {reminder.get('datetime', 'Now')}
 
     def check_habit_reminders(self):
         """Remind user about habits not logged today at their reminder time"""
+        if self._alert_open:  # before the query below, which marks the habits as reminded
+            return
         try:
             due_habits = self.assistant.habit_manager.get_due_habit_reminders()
             if not due_habits:
@@ -1635,7 +1634,7 @@ Time: {reminder.get('datetime', 'Now')}
             habit_names = ", ".join([h.get('name', 'Habit') for h in due_habits])
             message = f"⏰ Habit reminder: {habit_names}"
             self.message_area.setText(message)
-            QMessageBox.information(self, "⏰ Habit Reminder", message)
+            self._show_alert("⏰ Habit Reminder", message)
             if self.tts:
                 self.tts.speak(message, wait=False)
         except Exception as e:

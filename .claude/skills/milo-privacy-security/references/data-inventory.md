@@ -3,8 +3,9 @@
 | Data | Place | Protection | Retention |
 |---|---|---|---|
 | Finance type, category, amount, description | `finances` in `data/milo.db` | Fernet | until deleted |
-| Finance category and amount, second copy | `user_activity.activity_data` | none | no deletion path |
+| Finance type (expense or income) and row id | `user_activity` | none | no deletion path; category and amount removed in phase A4 |
 | Finance date, tasks, habits, reminders | `data/milo.db` | none | until deleted |
+| Previous database and vault key after a restore | `data/before-restore-*` | none | until the user deletes it; it can hold readable finance copies from before A4 |
 | Titles of deleted tasks | `user_activity.activity_data` | none | no deletion path |
 | Vault key | `assets/.vault_key` or `VAULT_MASTER_KEY` | file permissions | no rotation or backup |
 | PIN hash and salt | `assets/.pin_hash`, `assets/.pin_salt` | PBKDF2 | until deleted |

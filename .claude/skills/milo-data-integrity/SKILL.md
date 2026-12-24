@@ -10,7 +10,7 @@ Whether stored data is correct, complete and recoverable. Text parsing belongs t
 
 ## Verified context
 - `Database.conn` is a property: each thread gets its own `sqlite3` connection. Save with `with db.conn as conn:`, which commits or undoes everything. A bare `execute` for a write leaves a transaction open and blocks other threads.
-- `migrate_schema` runs at each start, stores `SCHEMA_VERSION` in `user_version`, and rewrites every finance row through `_encrypt_existing_finances`.
+- `migrate_schema` runs at each start, stores `SCHEMA_VERSION` in `user_version` (2 since phase A4, and it stays lower until the finance clean-up has succeeded), and rewrites every finance row through `_encrypt_existing_finances`.
 - Finance `transaction_type`, `category`, `amount` and `description` are Fernet ciphertext. SQL filters, sums and indexes on them cannot work; only `date` is queryable.
 - `reminders` is not in `create_tables`. It is created in `src/assistant.py` and `src/gui/reminders_tab.py`.
 - Managers cache for 300 s and must be invalidated after each write. `_invalidate_cache` replaces the dict so that a read running in another thread cannot store an old value. GUI tabs sometimes write through `db` directly.

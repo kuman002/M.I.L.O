@@ -160,7 +160,6 @@ def test_sec02_the_key_file_alone_does_not_decrypt(monkeypatch, tmp_path):
     assert not readable
 
 
-@finding("SEC-03", "A4")
 def test_sec03_expenses_are_not_also_stored_in_plaintext(db):
     from managers.finance_manager import FinanceManager
 
@@ -208,24 +207,27 @@ def add_due_reminder(window):
     window.db.conn.commit()
 
 
-@finding("SEC-01", "A4")
 def test_sec01_no_reminder_is_shown_before_the_pin(window, qtbot, monkeypatch):
     from PyQt5.QtWidgets import QMessageBox
 
+    earlier = Database()  # data/milo.db in the temporary folder, as an earlier run left it
+    add_due_reminder(SimpleNamespace(db=earlier))
+    earlier.close()
     shown = []
     monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: shown.append(args))
 
     def slow_pin(self):
-        add_due_reminder(self)
-        self.refresh_timer.setInterval(30)
+        if hasattr(self, "refresh_timer"):
+            self.refresh_timer.setInterval(30)
         qtbot.wait(400)
+        assert not shown
         return True
 
-    window(slow_pin)
-    assert not shown
+    opened = window(slow_pin)
+    opened.check_reminders()
+    assert len(shown) == 1  # it was only waiting for the PIN
 
 
-@finding("QT-01", "A4")
 def test_qt01_one_reminder_opens_one_popup(window, qtbot, monkeypatch):
     from PyQt5.QtWidgets import QMessageBox
 

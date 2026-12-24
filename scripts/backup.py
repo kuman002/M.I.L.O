@@ -235,8 +235,10 @@ def main() -> int:
             print(f"Backup written: {create(*places, passphrase, args.folder)}")
             print("Keep the passphrase safe. Without it nobody can open this backup.")
         else:
-            restore(args.file, passphrase, *places)
+            kept = restore(args.file, passphrase, *places)
             print("Restore complete. Start MILO and check your data.")
+            if kept:
+                print(f"Then delete {kept}. It is not encrypted and contains the old vault key.")
     except (BackupError, OSError) as e:
         print(f"ERROR: {e}")
         return 1

@@ -118,7 +118,7 @@ class FinanceManager:
             amount = float(amount)
             transaction_id = self.db.add_transaction('expense', category.strip(), amount, description)
             self._invalidate_cache()  # Clear cache since we added a transaction
-            self.db.log_activity('expense_added', f"{category}: {amount}")
+            self.db.log_activity('expense_added', f"Transaction ID: {transaction_id}")
             return {
                 'success': True,
                 'message': f"Expense of ${amount:.2f} added to {category}.",
@@ -149,7 +149,7 @@ class FinanceManager:
             amount = float(amount)
             transaction_id = self.db.add_transaction('income', category.strip(), amount, description)
             self._invalidate_cache()  # Clear cache since we added a transaction
-            self.db.log_activity('income_added', f"{category}: {amount}")
+            self.db.log_activity('income_added', f"Transaction ID: {transaction_id}")
             return {
                 'success': True,
                 'message': f"Income of ${amount:.2f} added to {category}.",

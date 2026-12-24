@@ -14,7 +14,7 @@ State which attacker a finding needs. (a) Someone at the unlocked desktop. (b) S
 ## Verified context
 - `PinManager`, `DataVault` and `capture_intruder` are in `src/core/security.py`. PBKDF2-SHA256, 200,000 rounds, random salt, constant-time compare. Fernet for fields.
 - The key comes from `VAULT_MASTER_KEY` or plaintext `assets/.vault_key`. It is not derived from the PIN, so the PIN protects the window and not the data.
-- `MainWindow.__init__` opens and decrypts data, and starts `refresh_timer`, before `_ensure_pin`.
+- `MainWindow.__init__` shows a "MILO is locked" label and asks for the PIN first. Database, speech, assistant, voice, tabs and timer are created only after `_ensure_pin` returns True. `tests/test_unlock_and_privacy.py` checks this.
 - `src/integrations/google_service.py` stores the token as a pickle and loads it at startup. Nothing calls `authenticate(interactive=True)`.
 - Security files are listed in `.gitignore`. No secrets were found in history at 1ce6700 using pattern matching.
 

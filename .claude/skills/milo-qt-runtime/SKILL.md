@@ -9,7 +9,7 @@ description: Reviews M.I.L.O.'s PyQt5 runtime behaviour - event loop blocking, w
 What runs on which thread, when, and what the user sees. Correctness of stored values belongs to `milo-data-integrity`.
 
 ## Verified context
-- `MainWindow` in `src/gui/main_window.py` builds everything in `__init__`: database, speech, app discovery, Whisper, tabs, timer, then the PIN dialog.
+- `MainWindow` in `src/gui/main_window.py` builds everything in `__init__`: the PIN dialog first, then database, speech, app discovery, Whisper, tabs and timer.
 - `refresh_timer` (30 s) calls `refresh_all`: rebuilds every table and chart, checks reminders, recomputes the dashboard, all on the GUI thread.
 - `_run_assistant_command_async` is the correct worker pattern: a thread runs the command and `VoiceCommandEmitter` signals return the result.
 - Exceptions to it: voice ADD_TASK and ADD_EXPENSE, calibration, enrollment, and `tts.speak(..., wait=True)` in `check_reminders`.

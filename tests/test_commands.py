@@ -529,7 +529,7 @@ def window(qtbot, monkeypatch, tmp_path):
     monkeypatch.setattr(main_window, "TextToSpeech", lambda *a, **k: MagicMock())
     for service in ("AppLauncher", "RPAService", "GoogleService"):
         monkeypatch.setattr(assistant_module, service, lambda *a, **k: MagicMock())
-    for name in ("_apply_blur", "_remove_blur", "prompt_voice_enrollment_if_needed", "check_reminders"):
+    for name in ("prompt_voice_enrollment_if_needed", "check_reminders"):
         monkeypatch.setattr(main_window.MainWindow, name, _nothing)
     monkeypatch.setattr(main_window.MainWindow, "_ensure_pin", lambda self: True)
     # Run commands at once instead of on a worker thread, so each step can be checked.

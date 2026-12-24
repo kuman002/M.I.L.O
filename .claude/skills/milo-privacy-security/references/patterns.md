@@ -1,11 +1,11 @@
 # Patterns from this codebase (commit 1ce6700)
 
 ## Plaintext copy beside ciphertext
-Incorrect, `FinanceManager.add_expense`: encrypts the row, then `log_activity('expense_added', f"{category}: {amount}")` stores the same values in plaintext.
-Correct: log the event type and row id only. Existing `user_activity` rows need cleaning, followed by a WAL checkpoint and VACUUM.
+Incorrect, `FinanceManager.add_expense` before phase A4: encrypts the row, then `log_activity('expense_added', f"{category}: {amount}")` stores the same values in plaintext.
+Correct: log the event type and row id only. `Database._remove_readable_finance_copies` cleans old rows once: blank them, VACUUM, then truncate the WAL. Blanking alone leaves the text in unused pages.
 
 ## Work before unlock
-Incorrect, `MainWindow.__init__`: `refresh_timer.start(30000)` runs before `_ensure_pin()`. The PIN dialog keeps the event loop alive, so due reminders are shown and spoken while locked.
+Incorrect, `MainWindow.__init__` before phase A4: `refresh_timer.start(30000)` runs before `_ensure_pin()`. The PIN dialog keeps the event loop alive, so due reminders are shown and spoken while locked.
 Correct: authenticate first, then open the database, build tabs and start timers.
 
 ## PIN reset by deletion

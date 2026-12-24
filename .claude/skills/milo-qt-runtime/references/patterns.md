@@ -1,7 +1,8 @@
 # Patterns from this codebase (commit 1ce6700)
 
 ## Timer and modal dialog
-Incorrect, `check_reminders`: reads pending rows, opens `QMessageBox.information`, speaks with `wait=True`, and only then marks the row completed. The timer fires inside the dialog's event loop and shows the same row again.
+Correct since phase A4: alerts opened by the timer go through `_show_alert`. Its `_alert_open` flag makes `check_reminders` and `check_habit_reminders` return before they read or mark anything, and a reminder is marked completed right after its popup closes. Use it for every new timer popup.
+Incorrect, `check_reminders` before phase A4: reads pending rows, opens `QMessageBox.information`, speaks with `wait=True`, and only then marks the row completed. The timer fires inside the dialog's event loop and shows the same row again.
 Correct: update the status before showing the dialog, or return early while one is open.
 
 ## Long work
