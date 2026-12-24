@@ -58,12 +58,6 @@ def _build_vr() -> "VoiceRecognizer":
     vr.SAMPLE_WIDTH = VoiceRecognizer.SAMPLE_WIDTH
     vr.enable_audio_preprocess = False
     vr.enable_noise_reduce = False
-    vr._command_items = tuple(VoiceRecognizer.COMMANDS.items())
-    vr._keyword_items = tuple(VoiceRecognizer.KEYWORD_COMMAND_MAP.items())
-    vr._command_first_tokens = tuple(
-        (phrase, cmd_id, phrase.split(" ", 1)[0])
-        for phrase, cmd_id in vr._command_items
-    )
     return vr
 
 

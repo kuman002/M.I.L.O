@@ -3,8 +3,9 @@ MILO Assistant - Main command handler
 Integrates all modules and handles user commands
 """
 
+import re
 from typing import Dict, Callable, Optional
-from datetime import datetime, timedelta
+from datetime import datetime
 from database.database import Database
 from managers.task_manager import TaskManager
 from managers.finance_manager import FinanceManager
@@ -15,6 +16,12 @@ from nlp.nlp_parser import NLPParser
 from voice.text_to_speech import TextToSpeech
 from automation.rpa_service import RPAService
 from integrations.google_service import GoogleService
+
+
+# An expense that the user dates on another day
+OTHER_DAY_RE = re.compile(
+    r"\b(?:yesterday|ago|last (?:night|week|month|year)|(?:last|on) (?:mon|tues|wednes|thurs|fri|satur|sun)day)\b"
+)
 
 
 class MILOAssistant:
@@ -73,25 +80,24 @@ class MILOAssistant:
         }
         
         try:
-            # Handle different intents
-            if intent == 'create_task':
-                title = entities.get('title', 'Untitled Task')
+            # Nothing is saved while something is unclear. With retry_text, the answer completes the command.
+            if entities.get('clarification_prompt'):
+                response['message'] = entities['clarification_prompt']
+                if entities.get('retry_text'):
+                    response['data'] = {
+                        'requires_clarification': True,
+                        'missing_entity': entities.get('missing_entity'),
+                        'retry_text': entities['retry_text'],
+                    }
+
+            elif intent == 'create_task' and not entities.get('title'):
+                response['message'] = "What is the task? For example, say 'add task buy milk'."
+
+            elif intent == 'create_task':
+                title = entities['title']
                 priority = entities.get('priority', 'medium')
                 due_date = entities.get('date')
 
-                # Defensive clarification loop: do not save when a critical entity is ambiguous.
-                if entities.get('missing_entity') == 'meridiem':
-                    response['message'] = entities.get('clarification_prompt') or "Did you mean AM or PM for that time?"
-                    response['success'] = False
-                    response['data'] = {
-                        'requires_clarification': True,
-                        'missing_entity': 'meridiem',
-                        'title': title,
-                        'priority': priority,
-                        'proposed_date': due_date,
-                    }
-                    return response
-                
                 result = self.task_manager.create_task(
                     title=title,
                     due_date=due_date,
@@ -111,8 +117,8 @@ class MILOAssistant:
                 tasks = self.task_manager.get_pending_tasks()
                 if tasks:
                     task_list = "\n".join([
-                        f"{i+1}. {task['title']} (Priority: {task['priority']})"
-                        for i, task in enumerate(tasks[:10])
+                        f"{task['id']}. {task['title']} (Priority: {task['priority']})"
+                        for task in tasks[:10]
                     ])
                     response['message'] = f"Here are your tasks:\n{task_list}"
                 else:
@@ -133,9 +139,17 @@ class MILOAssistant:
             elif intent == 'delete_task':
                 task_id = entities.get('task_id')
                 if task_id:
-                    result = self.task_manager.delete_task(task_id)
-                    response['message'] = result['message']
-                    response['success'] = result['success']
+                    task = self.task_manager.get_task_by_id(task_id)
+                    if task:
+                        response['message'] = f"Delete task {task_id}, '{task['title']}'? Say yes or no."
+                        response['data'] = {
+                            'requires_clarification': True,
+                            'missing_entity': 'confirm_delete',
+                            'task_id': task_id,
+                            'title': task['title'],
+                        }
+                    else:
+                        response['message'] = f"Task {task_id} not found."
                 else:
                     response['message'] = "Please specify which task to delete (e.g., 'delete task 1')."
                     response['success'] = False
@@ -147,6 +161,8 @@ class MILOAssistant:
                 if amount:
                     result = self.finance_manager.add_expense(category, amount)
                     response['message'] = result['message']
+                    if result['success'] and OTHER_DAY_RE.search(text.lower()):
+                        response['message'] = f"{result['message']} It is saved with today's date, because I can't save an earlier date yet."
                     response['success'] = result['success']
                 else:
                     response['message'] = "Please specify the amount (e.g., 'add expense 50 dollars')."
@@ -198,35 +214,37 @@ class MILOAssistant:
             
             elif intent == 'add_reminder':
                 message = entities.get('title', '').strip() or "Reminder"
-                reminder_dt = entities.get('date')
-                if not reminder_dt:
-                    reminder_dt = datetime.now().replace(second=0, microsecond=0) + timedelta(minutes=30)
-                    reminder_dt = reminder_dt.strftime('%Y-%m-%d %H:%M:%S')
-                
-                # Ensure reminders table exists and insert
-                cursor = self.db.conn.cursor()
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS reminders (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        message TEXT NOT NULL,
-                        datetime TEXT NOT NULL,
-                        status TEXT DEFAULT 'pending'
-                    )
-                """)
-                cursor.execute(
-                    "INSERT INTO reminders (message, datetime, status) VALUES (?, ?, ?)",
-                    (message, reminder_dt, 'pending')
-                )
-                self.db.conn.commit()
-                response['message'] = f"Reminder set: {message}"
-                response['success'] = True
+                try:
+                    reminder_dt = datetime.strptime(entities.get('date') or '', '%Y-%m-%d %H:%M:%S')
+                except (TypeError, ValueError):
+                    reminder_dt = None
+
+                if reminder_dt is None:
+                    response['message'] = f"When should I remind you about '{message}'?"
+                else:
+                    # Ensure reminders table exists and insert
+                    with self.db.conn as conn:
+                        conn.execute("""
+                            CREATE TABLE IF NOT EXISTS reminders (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                message TEXT NOT NULL,
+                                datetime TEXT NOT NULL,
+                                status TEXT DEFAULT 'pending'
+                            )
+                        """)
+                        conn.execute(
+                            "INSERT INTO reminders (message, datetime, status) VALUES (?, ?, ?)",
+                            # Without seconds: the reminder check compares this text with the current minute.
+                            (message, reminder_dt.strftime('%Y-%m-%d %H:%M'), 'pending')
+                        )
+                    response['message'] = f"Reminder set: {message}, on {reminder_dt.strftime('%A %d %B %Y at %H:%M')}."
+                    response['success'] = True
             
             elif intent == 'greeting':
                 response['message'] = "Hello! I'm MILO, your offline assistant. How can I help you today?"
                 response['success'] = True
             
             elif intent == 'time_query':
-                from datetime import datetime
                 current_time = datetime.now().strftime("%I:%M %p")
                 current_date = datetime.now().strftime("%A, %B %d, %Y")
                 response['message'] = f"The current time is {current_time} on {current_date}."
@@ -399,6 +417,13 @@ class MILOAssistant:
         
         return response
     
+    def confirm_delete(self, task_id: int, title: str) -> Dict:
+        """Delete a task after the user said yes, if it is still the task they were asked about"""
+        task = self.task_manager.get_task_by_id(task_id)
+        if not task or task['title'] != title:
+            return {'success': False, 'message': "That task has changed, so nothing was deleted."}
+        return self.task_manager.delete_task(task_id)
+
     def get_dashboard_data(self) -> Dict:
         """Get data for dashboard display"""
         pending_tasks = self.task_manager.get_pending_tasks()

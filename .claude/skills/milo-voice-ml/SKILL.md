@@ -9,9 +9,9 @@ description: Reviews M.I.L.O.'s speech pipeline and machine learning - Whisper t
 Audio capture through transcript, speaker identity, speech output, and every trained or downloaded model. What a transcript is allowed to do belongs to `milo-command-safety`; GUI threading belongs to `milo-qt-runtime`.
 
 ## Verified context
-- Voice SDK: `pveagle` is pinned to 2.0.1. Version 3.x changed `create_recognizer` and `process`, so speaker checks switched off and accepted everyone. Do not raise the pin without changing `security.py`. See [references/patterns.md](references/patterns.md).
+- Voice SDK: `pveagle` is pinned to 2.0.1. Version 3.x changed `create_recognizer` and `process`, so every voice would be rejected once a profile exists. Do not raise the pin without changing `security.py`. See [references/patterns.md](references/patterns.md).
 - `VoiceRecognizer` in `src/voice/voice_recognition_optimized.py`: `_listen_loop` (daemon thread) -> `_verify_speaker` -> `transcribe_audio_memory` -> callback. No wake word is required; every accepted transcript is processed.
-- `EagleSpeakerVerifier` in `src/core/security.py` handles enrollment and scoring.
+- `EagleSpeakerVerifier` in `src/core/security.py` handles enrollment, scoring and `delete_profile`. With a saved profile, `_verify_speaker` accepts only a score at or above the threshold and tells the window through `on_rejected`. Without one, everyone is accepted. Replacing or removing a profile needs the PIN. The 0.7 threshold and the averaging were never measured with the real engine.
 - `MiloSuggestionEngine` in `src/managers/suggestion_engine.py` trains on 16 hand-written rows and is presented as "Based on your routine" in `src/gui/main_window.py`.
 - `NLPParser._init_intent_classifier` trains on 18 phrases in 10 classes at each start.
 - `TextToSpeech` in `src/voice/text_to_speech.py` owns one worker thread and queue.
@@ -37,7 +37,7 @@ Audio capture through transcript, speaker identity, speech output, and every tra
 - Low: tuning and naming.
 
 ## Verification
-Use a fake profiler that counts frames, `VoiceRecognizer.__new__` to skip model loading, and synthetic arrays. Never open a real microphone: `test_TC_ENROLL_01` and `test_TC_ENROLL_05` do when one is present, and `tests/test_voice.py` does when run as a script.
+Use the fake SDK in `tests/test_voice_profile.py`, `VoiceRecognizer.__new__` to skip model loading, and synthetic arrays. Never open a real microphone: `test_TC_ENROLL_01` and `test_TC_ENROLL_05` do when one is present, and `tests/test_voice.py` does when run as a script.
 
 ## Plugins
 - `ecc:mle-reviewer` agent and `ecc:mle-workflow` for evaluation and release practice.

@@ -125,11 +125,14 @@ class TasksTab(BaseTab):
             return
         
         try:
-            self.assistant.task_manager.create_task(
+            result = self.assistant.task_manager.create_task(
                 title,
                 priority=self.task_priority.currentText().lower(),
                 due_date=self.task_date.date().toString("yyyy-MM-dd")
             )
+            if not result['success']:
+                QMessageBox.warning(self, "Not saved", result['message'])
+                return
             self.task_title.clear()
             self.load_tasks()
             self.refresh()
@@ -242,7 +245,7 @@ class TasksTab(BaseTab):
         # Priority
         layout.addWidget(QLabel("Priority:"))
         priority_combo = QComboBox()
-        priority_combo.addItems(["low", "medium", "high"])
+        priority_combo.addItems(["low", "medium", "high", "urgent"])
         priority_combo.setCurrentText(task.get('priority', 'medium'))
         layout.addWidget(priority_combo)
         
@@ -252,19 +255,22 @@ class TasksTab(BaseTab):
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         
-        if dialog.exec_() == QDialog.Accepted:
+        while dialog.exec_() == QDialog.Accepted:
             try:
-                self.assistant.task_manager.db.update_task(
+                result = self.assistant.task_manager.update_task(
                     task['id'],
-                    title=title_input.text(),
+                    title=title_input.text().strip(),
                     priority=priority_combo.currentText()
                 )
-                self.assistant.task_manager._invalidate_cache()
+            except Exception as e:
+                result = {'success': False, 'message': str(e)}
+            if result['success']:
                 self.load_tasks()
                 self.refresh()
                 self.speak("Task updated")
-            except Exception as e:
-                QMessageBox.critical(self, "Error", str(e))
+                return
+            # The dialog opens again with what the user typed
+            QMessageBox.warning(self, "Not saved", result['message'])
     
     def delete_task(self, task):
         """Delete task with confirmation"""
@@ -278,11 +284,13 @@ class TasksTab(BaseTab):
         
         if reply == QMessageBox.Yes:
             try:
-                self.assistant.task_manager.db.delete_task(task['id'])
-                self.assistant.task_manager._invalidate_cache()
+                result = self.assistant.task_manager.delete_task(task['id'])
                 self.load_tasks()
                 self.refresh()
-                self.speak("Task deleted")
+                if result['success']:
+                    self.speak("Task deleted")
+                else:
+                    QMessageBox.warning(self, "Not deleted", result['message'])
             except Exception as e:
                 QMessageBox.critical(self, "Error", str(e))
     

@@ -2,23 +2,26 @@
 Clean MILO Main Window
 Modularized interface
 """
+import math
 import sys
 import os
 import warnings
 import datetime
 import threading
+import time
 
 # Suppress matplotlib layout and math warnings
 warnings.filterwarnings('ignore', category=UserWarning, module='matplotlib')
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='matplotlib')
 
+from cryptography.fernet import Fernet
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QLineEdit, QTextEdit, QTabWidget,
-    QMessageBox, QFrame, QInputDialog, QGraphicsBlurEffect, QStyle,
+    QMessageBox, QFrame, QInputDialog, QStyle,
     QProgressDialog, QApplication
 )
-from PyQt5.QtCore import QTimer, pyqtSignal, QObject
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QObject
 from PyQt5.QtGui import QFont, QIcon
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -34,10 +37,12 @@ class VoiceCommandEmitter(QObject):
     assistant_error = pyqtSignal(str, str, str)
 
 
-from database.database import Database
+from database.database import DB_PATH, Database, key_fits
 from assistant import MILOAssistant
+from nlp.command_values import meridiem_answer, strip_lead, time_answer
 from voice.voice_recognition_optimized import VoiceRecognizer
 from voice.text_to_speech import TextToSpeech
+from core import security
 from core.security import PinManager, capture_intruder
 
 from gui.dashboard_tab import DashboardTab
@@ -65,7 +70,6 @@ class MainWindow(QMainWindow):
                 try:
                     icon = QIcon(icon_path)
                     self.setWindowIcon(icon)
-                    from PyQt5.QtWidgets import QApplication
                     QApplication.setWindowIcon(icon)
                     print(f"[GUI] Icon loaded: {icon_file} (window + taskbar)")
                     icon_set = True
@@ -79,6 +83,26 @@ class MainWindow(QMainWindow):
         # Initialize PIN manager
         self.pin_manager = PinManager()
         
+        self._is_closing = False
+        self._alert_open = False
+        self.db = self.tts = self.voice_recognizer = None  # closeEvent runs without them when the PIN is refused
+
+        # Apply styling
+        self._dark_theme = True
+        self.setStyleSheet(self.get_styles())
+
+        # Ask for the PIN before anything personal is opened, shown or spoken.
+        locked = QLabel("🔒 MILO is locked")
+        locked.setAlignment(Qt.AlignCenter)
+        self.setCentralWidget(locked)
+        self.showMaximized()
+        QApplication.processEvents()  # Ensure window is rendered before PIN dialog
+        if not self._ensure_pin():
+            self.close()
+            return
+        locked.setText("Loading MILO...")
+        locked.repaint()
+
         # Initialize core
         self.db = Database()
         self.tts = TextToSpeech()
@@ -95,34 +119,19 @@ class MainWindow(QMainWindow):
         # Initialize optimized voice recognition
         print("[GUI] Initializing Voice Recognition...")
         self.voice_recognizer = VoiceRecognizer(model_size="base")
+        self.voice_recognizer.on_rejected = self.voice_emitter.status_update.emit
         self.is_listening = False
         self._pending_clarification = None
-        
-        # Apply styling
-        self._dark_theme = True
-        self.setStyleSheet(self.get_styles())
         
         # Build UI
         self.setup_ui()
 
         # Timers
-        self._is_closing = False
         self.refresh_timer = QTimer()
         self.refresh_timer.timeout.connect(self.refresh_all)
         self.refresh_timer.start(30000)
         
-        # Show window with blur effect and authenticate
-        self.showMaximized()
-        self._apply_blur()
-        QApplication.processEvents()  # Ensure window is rendered before PIN dialog
-
-        # PIN check with blurred background
-        if not self._ensure_pin():
-            self.close()
-            return
-
         self.authenticated = True
-        self._remove_blur()
 
         # Prompt user to enroll voice profile after successful unlock
         QTimer.singleShot(700, self.prompt_voice_enrollment_if_needed)
@@ -1000,8 +1009,18 @@ QPushButton#themeToggleBtn:hover {
         
         return footer
     
+    def _show_alert(self, title: str, text: str):
+        """Show a popup. The refresh timer keeps running meanwhile and must not open another one."""
+        self._alert_open = True
+        try:
+            QMessageBox.information(self, title, text)
+        finally:
+            self._alert_open = False
+
     def check_reminders(self):
         """Check for due reminders"""
+        if self._alert_open:
+            return
         try:
             import datetime
             now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -1030,8 +1049,14 @@ Time: {reminder.get('datetime', 'Now')}
                 """.strip()
                 
                 self.message_area.setText(reminder_text)
-                QMessageBox.information(self, "⏰ REMINDER", reminder_text)
-                
+                self._show_alert("⏰ REMINDER", reminder_text)
+
+                with self.db.conn as conn:
+                    conn.execute(
+                        "UPDATE reminders SET status = 'completed' WHERE id = ?",
+                        (reminder.get('id'),)
+                    )
+
                 try:
                     spoken_message = f"Reminder: {message}"
                     if self.tts:
@@ -1040,12 +1065,6 @@ Time: {reminder.get('datetime', 'Now')}
                     print(f"[Reminders] TTS Error: {tts_error}")
                 
                 self.log_command(f"Reminder: {message}", f"Reminder triggered at {reminder.get('datetime')}", "system")
-                
-                cursor.execute(
-                    "UPDATE reminders SET status = 'completed' WHERE id = ?",
-                    (reminder.get('id'),)
-                )
-                self.db.conn.commit()
             
             if reminders and self.reminders_tab:
                 self.reminders_tab.load_reminders()
@@ -1119,7 +1138,7 @@ Time: {reminder.get('datetime', 'Now')}
         if not text or not text.strip():
             return
 
-        if self._apply_pending_meridiem_clarification(text, source="voice"):
+        if self._answer_pending_question(text, source="voice"):
             return
         
         # Update UI immediately to show we heard something
@@ -1134,37 +1153,12 @@ Time: {reminder.get('datetime', 'Now')}
                 print(f"[Voice] Matched command: {command_id} ('{matched_phrase}') with confidence {confidence}%")  # Debug log
                 self.update_status(f"✅ Command: {matched_phrase} ({confidence:.0f}%)")
                 
-                if command_id == "ADD_TASK":
-                    # If spoken text already contains details, execute directly.
-                    response = self.assistant.process_command(text)
-                    response_data = response.get("data") or {}
-                    if response_data.get("requires_clarification"):
-                        prompt = response.get("message", "Did you mean AM or PM for that time?")
-                        self._pending_clarification = response_data
-                        self.message_area.setText(prompt)
-                        self.log_command(text, prompt, "voice")
-                        if self.tts:
-                            self.tts.speak(prompt, wait=False)
-                    elif response.get("intent") == "create_task" and response.get("success"):
-                        message = response.get("message", "Task added.")
-                        self.message_area.setText(message)
-                        self.tabs.setCurrentIndex(1)
-                        self.log_command(text, message, "voice")
-                        self.refresh_all()
-                    else:
-                        self.add_task_dialog()
-                        self.log_command(text, "Opening add task dialog", "voice")
-                elif command_id == "ADD_EXPENSE":
-                    response = self.assistant.process_command(text)
-                    if response.get("intent") == "add_expense" and response.get("success"):
-                        message = response.get("message", "Expense added.")
-                        self.message_area.setText(message)
-                        self.tabs.setCurrentIndex(2)
-                        self.log_command(text, message, "voice")
-                        self.refresh_all()
-                    else:
-                        self.add_transaction_dialog()
-                        self.log_command(text, "Opening add expense dialog", "voice")
+                if command_id == "ADD_TASK" and strip_lead(text) == matched_phrase:
+                    self.add_task_dialog()
+                    self.log_command(text, "Opening add task dialog", "voice")
+                elif command_id == "ADD_EXPENSE" and strip_lead(text) == matched_phrase:
+                    self.add_transaction_dialog()
+                    self.log_command(text, "Opening add expense dialog", "voice")
                 elif command_id == "CHECK_BALANCE":
                     self.show_balance_message()
                 elif command_id == "ADD_HABIT":
@@ -1173,18 +1167,6 @@ Time: {reminder.get('datetime', 'Now')}
                 elif command_id == "LOG_HABIT":
                     self.log_habit_dialog()
                     self.log_command(text, "Opening habit log dialog", "voice")
-                elif command_id == "REMIND_ME":
-                    reminder_info = self.voice_recognizer.parse_reminder_command(text)
-                    if reminder_info:
-                        response = self.reminders_tab.create_voice_reminder(reminder_info)
-                        self.message_area.setText(response)
-                        self.log_command(text, response, "voice")
-                        self.tabs.setCurrentIndex(4)
-                    else:
-                        response = "I didn't understand the reminder time. Please try: 'Remind me to call mom in 5 minutes'"
-                        self.message_area.setText(response)
-                        self.tts.speak(response, wait=False)
-                        self.log_command(text, response, "voice")
                 elif command_id == "REFRESH":
                     self.refresh_all()
                     self.update_status("✅ Refreshed")
@@ -1233,8 +1215,6 @@ Time: {reminder.get('datetime', 'Now')}
     
     def process_voice_text(self, text: str):
         """Process voice text through assistant"""
-        if self._apply_pending_meridiem_clarification(text, source="voice"):
-            return
 
         self.message_area.setText(f"Processing: {text}...")
         self._run_assistant_command_async(text, source="voice")
@@ -1255,14 +1235,12 @@ Time: {reminder.get('datetime', 'Now')}
         if not isinstance(response, dict):
             response = {}
 
-        response_data = response.get('data') or {}
+        response_data = response.get('data')
         message = response.get('message', 'Done')
         self.message_area.setText(message)
 
-        if response_data.get('requires_clarification'):
-            self._pending_clarification = response_data
-            if self.tts and source == "voice":
-                self.tts.speak(message, wait=False)
+        if isinstance(response_data, dict) and response_data.get('requires_clarification'):
+            self._pending_clarification = {**response_data, 'asked_at': time.monotonic()}
             self.log_command(text, message, source)
             return
 
@@ -1270,6 +1248,9 @@ Time: {reminder.get('datetime', 'Now')}
             print(f"[Assistant] Intent: {response.get('intent')}, Success: {response.get('success')}")
 
         self.log_command(text, message, source)
+        tab = {'create_task': 1, 'add_expense': 2, 'add_income': 2, 'add_reminder': 4}.get(response.get('intent', ''))
+        if source == "voice" and response.get('success') and tab:
+            self.tabs.setCurrentIndex(tab)
         self.refresh_all()
 
     def _handle_async_assistant_error(self, text: str, error: str, source: str):
@@ -1362,6 +1343,17 @@ Time: {reminder.get('datetime', 'Now')}
 
     def enroll_voice_profile(self):
         """Enroll speaker profile for voice biometrics"""
+        biometrics = getattr(self.voice_recognizer, "voice_biometrics", None)
+        if biometrics and biometrics.has_profile():
+            # Otherwise anyone at the open window could become the accepted speaker.
+            if not self._ask_pin("Change voice profile"):
+                return
+            action = self._ask_profile_action()
+            if action == "remove":
+                self._remove_voice_profile(biometrics)
+            if action != "replace":
+                return
+
         if not self.voice_recognizer or not self.voice_recognizer.is_available():
             QMessageBox.warning(self, "Voice Recognition", "Voice recognition is not available.")
             return
@@ -1448,6 +1440,29 @@ Time: {reminder.get('datetime', 'Now')}
             self.status_label.style().unpolish(self.status_label)
             self.status_label.style().polish(self.status_label)
 
+    def _ask_profile_action(self) -> str | None:
+        box = QMessageBox(self)
+        box.setWindowTitle("Voice Profile")
+        box.setText("A voice profile is saved. MILO accepts voice commands only from that speaker.")
+        box.setInformativeText("If you remove it, MILO accepts voice commands from anyone.")
+        replace = box.addButton("Replace", QMessageBox.AcceptRole)
+        remove = box.addButton("Remove", QMessageBox.DestructiveRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel)
+        box.exec_()
+        return {replace: "replace", remove: "remove"}.get(box.clickedButton())
+
+    def _remove_voice_profile(self, biometrics) -> None:
+        try:
+            biometrics.delete_profile()
+        except OSError as e:
+            QMessageBox.warning(self, "Voice Profile", f"The voice profile could not be removed: {e}")
+            return
+        self.status_label.setText("Voice profile removed")
+        QMessageBox.information(
+            self, "Voice Profile", "The voice profile was removed. MILO now accepts voice commands from anyone."
+        )
+
     def prompt_voice_enrollment_if_needed(self):
         """Ask user to enroll voice profile if biometrics is available and not enrolled yet."""
         try:
@@ -1477,8 +1492,15 @@ Time: {reminder.get('datetime', 'Now')}
             print(f"[GUI] Voice enrollment prompt skipped: {e}")
 
     def _ensure_pin(self) -> bool:
-        """Prompt for PIN and trigger intruder capture on repeated failure"""
+        """Ask for the PIN, then make sure the vault key can be opened. Nothing is loaded if this returns False."""
+        return self._check_pin() and self._ensure_key()
+
+    def _check_pin(self) -> bool:
         if not self.pin_manager.has_pin():
+            # Without this, deleting the PIN file would let anyone choose a new PIN.
+            used_before = (DB_PATH, security.KEY_FILE, security.recovery_file())
+            if any(map(os.path.exists, used_before)) and not self._recover():
+                return False
             QMessageBox.information(self, "Set PIN", "Create a new PIN to secure MILO.")
             while True:
                 pin = self._prompt_pin("Set PIN", "Enter a new PIN (4-10 digits):")
@@ -1498,37 +1520,122 @@ Time: {reminder.get('datetime', 'Now')}
                 self.pin_manager.set_pin(pin)
                 return True
 
-        for attempt in range(1, 4):
-            pin = self._prompt_pin("Unlock MILO", f"Enter PIN (attempt {attempt} of 3):")
+        return self._ask_pin("Unlock MILO")
+
+    def _ask_pin(self, title: str) -> bool:
+        while True:
+            locked = self.pin_manager.seconds_locked()
+            if locked:
+                minutes = math.ceil(locked / 60)
+                QMessageBox.critical(self, "Access Denied", f"Too many wrong PINs. Try again in {minutes} minutes.")
+                return False
+            left = self.pin_manager.attempts_left()
+            pin = self._prompt_pin(title, f"Enter PIN (attempts left: {left}):")
             if pin is None:
                 return False
             if self.pin_manager.verify_pin(pin):
                 return True
+            if self.pin_manager.seconds_locked():
+                capture_intruder()
 
-        capture_intruder()
-        QMessageBox.critical(self, "Access Denied", "Too many failed attempts.")
-        return False
+    def _current_key(self) -> bytes | None:
+        """The vault key, or None if it is missing, cannot be opened or does not fit the data."""
+        try:
+            key = security.load_key()
+            return key if key_fits(key) else None
+        except (security.KeyUnreadable, ValueError):
+            return None
+
+    def _ensure_key(self) -> bool:
+        """Lock the key to this Windows account, but only after a recovery copy exists."""
+        from_environment = bool(security.environment_key())
+        key = self._current_key()
+        new = key is None
+        if new:
+            key = Fernet.generate_key()
+            if from_environment or os.path.exists(security.recovery_file()) or not key_fits(key):
+                return self._recover()
+            os.makedirs(os.path.dirname(security.KEY_FILE), exist_ok=True)
+
+        problem = ""
+        try:
+            if not security.recovery_matches(key):
+                passphrase = self._new_passphrase()
+                if passphrase is None:
+                    problem = "No recovery passphrase was set."
+                else:
+                    security.write_recovery(passphrase, key)
+            # A readable file left beside VAULT_MASTER_KEY is locked too, unless it holds another key.
+            has_file = os.path.exists(security.KEY_FILE)
+            readable = has_file and not security.key_is_locked() and security.read_key_file(security.KEY_FILE) == key
+            if not problem and (new or readable):
+                security.write_key(key)
+        except (OSError, security.KeyUnreadable) as e:
+            problem = str(e)
+        if problem:
+            if new:
+                security.write_readable_key(key)
+            QMessageBox.warning(
+                self, "Not protected",
+                f"{problem}\n\nYour data is not protected yet: anyone who copies the MILO folder can read your "
+                "finances. MILO asks again at the next start.",
+            )
+        return True
+
+    def _new_passphrase(self) -> str | None:
+        while True:
+            passphrase = self._prompt_pin(
+                "Protect MILO",
+                "MILO will lock your finances to this Windows account.\n"
+                "Choose a recovery passphrase for a new computer or a forgotten PIN.\n"
+                "Write it down: nobody can reset it.\n\n"
+                f"Recovery passphrase (at least {security.MIN_PASSPHRASE} characters):",
+            )
+            if passphrase is None:
+                return None
+            if len(passphrase) < security.MIN_PASSPHRASE:
+                QMessageBox.warning(self, "Too short", f"Use at least {security.MIN_PASSPHRASE} characters.")
+                continue
+            repeated = self._prompt_pin("Protect MILO", "Repeat the recovery passphrase:")
+            if repeated is None:
+                return None
+            if repeated == passphrase:
+                return passphrase
+            QMessageBox.warning(self, "Passphrases differ", "The passphrases do not match. Try again.")
+
+    def _recover(self) -> bool:
+        """Ask for the recovery passphrase. If needed, lock the recovered key to this Windows account."""
+        current = self._current_key()
+        if current is None and security.environment_key():
+            QMessageBox.critical(
+                self, "Wrong key", "VAULT_MASTER_KEY does not open your finance records. Correct or remove it."
+            )
+            return False
+        if not os.path.exists(security.recovery_file()):
+            QMessageBox.critical(
+                self, "Recovery needed",
+                "The PIN or the vault key is missing or cannot be opened, and there is no recovery copy.\n"
+                "Restore a backup. INSTALLATION.md explains how.",
+            )
+            return False
+        while True:
+            passphrase = self._prompt_pin("Recover MILO", "Enter your recovery passphrase:")
+            if passphrase is None:
+                return False
+            try:
+                key = security.read_recovery(passphrase)
+                if key != current:
+                    if current is not None or not key_fits(key):
+                        raise security.KeyUnreadable("This recovery copy belongs to other data.")
+                    security.write_key(key)
+                return True
+            except (OSError, security.KeyUnreadable) as e:
+                QMessageBox.warning(self, "Recovery failed", str(e))
 
     def _prompt_pin(self, title: str, label: str) -> str:
         pin, ok = QInputDialog.getText(self, title, label, QLineEdit.Password)
         return pin if ok else None
     
-    def _apply_blur(self):
-        """Apply blur effect to the central widget"""
-        try:
-            blur_effect = QGraphicsBlurEffect()
-            blur_effect.setBlurRadius(15)
-            self.centralWidget().setGraphicsEffect(blur_effect)
-        except Exception as e:
-            print(f"[GUI] Failed to apply blur: {e}")
-    
-    def _remove_blur(self):
-        """Remove blur effect from the central widget"""
-        try:
-            self.centralWidget().setGraphicsEffect(None)
-        except Exception as e:
-            print(f"[GUI] Failed to remove blur: {e}")
-
     def _is_valid_pin(self, pin: str) -> bool:
         return pin.isdigit() and 4 <= len(pin) <= 10
     
@@ -1588,7 +1695,7 @@ Time: {reminder.get('datetime', 'Now')}
         if not text:
             return
 
-        if self._apply_pending_meridiem_clarification(text, source="text"):
+        if self._answer_pending_question(text, source="text"):
             self.input_field.clear()
             return
         
@@ -1596,76 +1703,50 @@ Time: {reminder.get('datetime', 'Now')}
         self.input_field.clear()
         self._run_assistant_command_async(text, source="text")
 
-    def _extract_meridiem_choice(self, text: str):
-        import re
-        normalized = (text or "").strip().lower()
-        if not normalized:
-            return None
-        if re.search(r"\b(a\.?m\.?)\b", normalized):
-            return "am"
-        if re.search(r"\b(p\.?m\.?)\b", normalized):
-            return "pm"
-        return None
-
-    def _apply_pending_meridiem_clarification(self, text: str, source: str = "voice") -> bool:
+    def _answer_pending_question(self, text: str, source: str) -> bool:
+        """Use the text as the answer to MILO's last question. Return False when it is a new command."""
         pending = self._pending_clarification
-        if not pending or pending.get("missing_entity") != "meridiem":
+        if not pending:
             return False
 
-        meridiem = self._extract_meridiem_choice(text)
-        if not meridiem:
-            prompt = "Please say just AM or PM so I can finish creating your task."
-            self.message_area.setText(prompt)
-            self.log_command(text, prompt, source)
-            if self.tts and source == "voice":
-                self.tts.speak(prompt, wait=False)
+        self._pending_clarification = None
+        answer = strip_lead(text)
+        if answer in ("no", "cancel", "stop", "never mind", "nevermind", "forget it"):
+            self._show_reply(text, "OK, cancelled. Nothing was changed.", source)
             return True
 
-        title = pending.get("title") or "Untitled Task"
-        priority = pending.get("priority", "medium")
-        due_date = pending.get("proposed_date")
+        missing = pending.get("missing_entity")
+        if missing == "confirm_delete":
+            # A 'yes' said much later is probably not about this question.
+            if answer not in ("yes", "yes delete it", "yes, delete it") or time.monotonic() - pending["asked_at"] > 60:
+                return False
+            try:
+                message = self.assistant.confirm_delete(pending["task_id"], pending["title"])["message"]
+            except Exception as e:
+                message = f"The task was not deleted: {e}"
+            self._show_reply(text, message, source)
+            self.refresh_all()
+            return True
 
-        try:
-            if due_date:
-                dt = datetime.datetime.strptime(due_date, "%Y-%m-%d %H:%M:%S")
-                hour = dt.hour
-                if meridiem == "am":
-                    if hour >= 12:
-                        hour -= 12
-                elif meridiem == "pm":
-                    if hour < 12:
-                        hour += 12
-                dt = dt.replace(hour=hour)
-                due_date = dt.strftime("%Y-%m-%d %H:%M:%S")
-
-            result = self.assistant.task_manager.create_task(
-                title=title,
-                due_date=due_date,
-                priority=priority,
-            )
-
-            if result.get("success"):
-                date_info = f" for {due_date}" if due_date else ""
-                message = f"OK, I've added '{title}'{date_info}."
-                self._pending_clarification = None
-                self.message_area.setText(message)
-                self.log_command(text, message, source)
-                if self.tts and source == "voice":
-                    self.tts.speak(message, wait=False)
-                self.refresh_all()
-            else:
-                message = result.get("message", "I couldn't create that task.")
-                self.message_area.setText(message)
-                self.log_command(text, message, source)
-                if self.tts and source == "voice":
-                    self.tts.speak(message, wait=False)
-        except Exception as e:
-            message = f"Unable to apply AM or PM clarification: {e}"
-            self.message_area.setText(message)
-            self.log_command(text, message, source)
-
+        if missing == "meridiem":
+            value = meridiem_answer(text, pending["retry_text"])
+            if not value:
+                self._pending_clarification = pending
+                self._show_reply(text, "Please say AM or PM, or say cancel.", source)
+                return True
+        else:
+            value = time_answer(text, datetime.datetime.now())
+            if not value:
+                return False
+        self._run_assistant_command_async(pending["retry_text"].replace("{answer}", value), source)
         return True
-    
+
+    def _show_reply(self, text: str, message: str, source: str):
+        self.message_area.setText(message)
+        self.log_command(text, message, source)
+        if self.tts and source == "voice":
+            self.tts.speak(message, wait=False)
+
     def refresh_all(self):
         """Refresh all data"""
         if getattr(self, '_is_closing', False):
@@ -1689,6 +1770,8 @@ Time: {reminder.get('datetime', 'Now')}
 
     def check_habit_reminders(self):
         """Remind user about habits not logged today at their reminder time"""
+        if self._alert_open:  # before the query below, which marks the habits as reminded
+            return
         try:
             due_habits = self.assistant.habit_manager.get_due_habit_reminders()
             if not due_habits:
@@ -1697,7 +1780,7 @@ Time: {reminder.get('datetime', 'Now')}
             habit_names = ", ".join([h.get('name', 'Habit') for h in due_habits])
             message = f"⏰ Habit reminder: {habit_names}"
             self.message_area.setText(message)
-            QMessageBox.information(self, "⏰ Habit Reminder", message)
+            self._show_alert("⏰ Habit Reminder", message)
             if self.tts:
                 self.tts.speak(message, wait=False)
         except Exception as e:

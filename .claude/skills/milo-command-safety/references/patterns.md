@@ -1,4 +1,5 @@
 # Patterns from this codebase
+The incorrect examples for words, numbers, LLM output and list positions are from before phase A3 and are fixed. OCR and active window are still open.
 
 ## Word matching
 Incorrect, `_fallback_parse`: `any(word in text_lower for word in ["hello", "hi", "hey"])` matches inside "this".
@@ -7,6 +8,10 @@ Correct, already used elsewhere in the file: `re.search(r"\b(click|tap)\b", text
 ## Normalizing before number parsing
 Incorrect, `_normalize_text`: `re.sub(r"[^a-z0-9\s]", " ", t)` turns `12.50` into `12 50`, and the amount regex then takes the first number.
 Correct: extract the amount from the raw text first (keep `.` and strip thousands separators), then normalize for intent matching. If two amounts remain, ask.
+
+## Time next to a word that moves it
+Incorrect: taking "6 pm" from "quarter to 6 pm", or 9 am tomorrow from "on the 5th at 9 am".
+Correct, `_SHIFTED_RE` in `command_values.py`: treat the time as unclear and ask. When adding a time form, also test what happens when only part of it is recognised.
 
 ## LLM output
 Incorrect, `parse`: `json.loads(response)` is accepted as is, confidence is set to 0.99, and any exception disables the LLM for the session.

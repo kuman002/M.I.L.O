@@ -49,10 +49,10 @@ Thumbs.db
 # Security artifacts
 *.milobackup
 *.restoring
-assets/.vault_key
-assets/.pin_hash
-assets/.pin_salt
-assets/.eagle_profile
+assets/.vault_key*
+assets/.pin_hash*
+assets/.pin_salt*
+assets/.eagle_profile*
 assets/.intruder/
 
 # Voice models (auto-downloaded)

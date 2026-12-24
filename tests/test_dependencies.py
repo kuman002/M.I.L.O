@@ -86,6 +86,13 @@ def test_voice_sdk_accepts_the_calls_milo_makes():
     inspect.signature(pveagle.create_recognizer).bind(access_key="x", speaker_profiles=[object()])
     inspect.signature(pveagle.Eagle.process).bind(None, [0])
     assert hasattr(pveagle.Eagle, "frame_length")
+    inspect.signature(pveagle.EagleProfiler.enroll).bind(None, [0])
+    for owner, names in (
+        (pveagle.EagleProfiler, ("export", "reset", "sample_rate")),
+        (pveagle.Eagle, ("reset", "delete")),
+        (pveagle.EagleProfile, ("from_bytes", "to_bytes")),
+    ):
+        assert all(hasattr(owner, name) for name in names)
 
 
 def test_app_imports_without_optional_packages(tmp_path):

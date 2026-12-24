@@ -25,7 +25,7 @@ Test safety, coverage and shipping. Finding defects inside a component belongs t
 Ask before installing packages or tools. Do not use a real microphone, webcam, keyboard automation, account or `data/` folder.
 
 ## Security and performance
-- Release artifacts must not contain `.env`, `data/`, `assets/.vault_key`, `.pin_*`, `.eagle_profile` or `.intruder/`.
+- Release artifacts must not contain `.env`, `data/`, `assets/.vault_key*`, `.pin_*`, `.eagle_profile` or `.intruder/`.
 - Record startup time and refresh time per release on one named computer.
 
 ## Severity

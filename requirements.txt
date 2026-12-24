@@ -24,7 +24,7 @@ noisereduce==3.0.3
 rapidfuzz==3.14.7
 # CPU build. For an NVIDIA GPU see INSTALLATION.md.
 torch==2.16.0
-# pveagle 3.x changed the functions MILO calls and silently disables speaker checks.
+# pveagle 3.x changed the functions MILO calls. With it, MILO rejects every voice once a profile exists.
 pveagle==2.0.1
 
 # --- Language understanding (optional, falls back to local rules) ---

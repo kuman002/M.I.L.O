@@ -2,15 +2,14 @@
 
     python scripts/backup.py create <folder>
     python scripts/backup.py restore <file>
+    python scripts/backup.py restore-key <file>
 
 The backup is one file, encrypted with a passphrase. It holds the database and the vault key,
 not the PIN, voice profile, Google login or webcam photos.
 """
 
 import argparse
-import base64
 import getpass
-import hashlib
 import io
 import os
 import shutil
@@ -31,23 +30,16 @@ from core import security  # noqa: E402
 from database.database import SCHEMA_VERSION  # noqa: E402
 
 MAGIC = b"MILOBAK1"
-SCRYPT_N = 2**17  # about 128 MB and well under a second; part of the file format
 
 
 class BackupError(Exception):
     """A problem the user can act on."""
 
 
-def _cipher(passphrase: str, salt: bytes) -> Fernet:
-    key = hashlib.scrypt(passphrase.encode(), salt=salt, n=SCRYPT_N, r=8, p=1, maxmem=2**28, dklen=32)
-    return Fernet(base64.urlsafe_b64encode(key))
-
-
 def _environment_key() -> bytes:
     # Same order as MILO: main.py, then DataVault. They read some .env files differently.
     load_dotenv(ROOT / ".env")
-    security._load_env_file(str(ROOT))
-    return os.getenv("VAULT_MASTER_KEY", "").strip().encode()
+    return security.environment_key()
 
 
 def _write(path: Path, content: bytes) -> None:
@@ -98,7 +90,7 @@ def _read(file: Path, passphrase: str) -> tuple[bytes, bytes]:
         raise BackupError("This is not a MILO backup file.")
     salt, token = content[len(MAGIC) : len(MAGIC) + 16], content[len(MAGIC) + 16 :]
     try:
-        with zipfile.ZipFile(io.BytesIO(_cipher(passphrase, salt).decrypt(token))) as archive:
+        with zipfile.ZipFile(io.BytesIO(security.passphrase_cipher(passphrase, salt).decrypt(token))) as archive:
             return archive.read("milo.db"), archive.read("vault.key")
     except InvalidToken:
         raise BackupError("Wrong passphrase, or the backup file is damaged.") from None
@@ -106,13 +98,14 @@ def _read(file: Path, passphrase: str) -> tuple[bytes, bytes]:
 
 def create(db_path: Path, key_path: Path, passphrase: str, folder: Path) -> Path:
     """Write a verified backup into folder. MILO may stay open."""
-    if len(passphrase) < 12:
-        raise BackupError("Use a passphrase of at least 12 characters.")
+    if len(passphrase) < security.MIN_PASSPHRASE:
+        raise BackupError(f"Use a passphrase of at least {security.MIN_PASSPHRASE} characters.")
     if not Path(db_path).is_file():
         raise BackupError(f"There is no database at {db_path}.")
-    key = _environment_key() or (Path(key_path).read_bytes() if Path(key_path).is_file() else b"")
-    if not key:
-        raise BackupError(f"The vault key is missing ({key_path}). Without it the finances cannot be read.")
+    try:
+        key = _environment_key() or security.read_key_file(key_path)
+    except security.KeyUnreadable as e:
+        raise BackupError(f"{e} Without it the finances cannot be read.") from e
 
     with tempfile.TemporaryDirectory() as temp:
         copy = Path(temp) / "milo.db"
@@ -140,7 +133,7 @@ def create(db_path: Path, key_path: Path, passphrase: str, folder: Path) -> Path
     file = folder / f"milo-{datetime.now():%Y%m%d-%H%M%S-%f}.milobackup"
     unfinished = file.with_suffix(".unfinished")
     try:
-        _write(unfinished, MAGIC + salt + _cipher(passphrase, salt).encrypt(plain.getvalue()))
+        _write(unfinished, MAGIC + salt + security.passphrase_cipher(passphrase, salt).encrypt(plain.getvalue()))
         if _read(unfinished, passphrase) != (database, key):
             raise BackupError("The backup could not be read back. Try another drive.")
         os.replace(unfinished, file)
@@ -149,10 +142,7 @@ def create(db_path: Path, key_path: Path, passphrase: str, folder: Path) -> Path
     return file
 
 
-def restore(file: Path, passphrase: str, db_path: Path, key_path: Path) -> Path | None:
-    """Replace the database and key. Return the folder that now holds the previous ones, if any."""
-    db_path, key_path = Path(db_path), Path(key_path)
-    database, key = _read(file, passphrase)
+def _refuse_other_environment_key(key: bytes) -> None:
     environment_key = _environment_key()
     if environment_key and environment_key != key:
         raise BackupError(
@@ -160,28 +150,58 @@ def restore(file: Path, passphrase: str, db_path: Path, key_path: Path) -> Path 
             "Remove it from .env or the environment, keep a copy, and run restore again."
         )
 
+
+def restore_key(file: Path, passphrase: str, db_path: Path, key_path: Path) -> None:
+    """Take only the key from a backup and keep the current database."""
+    _, key = _read(file, passphrase)
+    _refuse_other_environment_key(key)
+    if not Path(db_path).is_file():
+        raise BackupError(f"There is no database at {db_path}. Use restore.")
+    if _check(db_path, key):
+        raise BackupError("The current database was encrypted with another key. Nothing was changed.")
+    Path(key_path).parent.mkdir(parents=True, exist_ok=True)
+    try:
+        security.write_recovery(passphrase, key, key_path)
+        security.write_key(key, key_path)
+    except security.KeyUnreadable as e:
+        raise BackupError(str(e)) from e
+
+
+def restore(file: Path, passphrase: str, db_path: Path, key_path: Path) -> Path | None:
+    """Replace the database and key. Return the folder that now holds the previous ones, if any."""
+    db_path, key_path = Path(db_path), Path(key_path)
+    database, key = _read(file, passphrase)
+    _refuse_other_environment_key(key)
+
     db_path.parent.mkdir(parents=True, exist_ok=True)
     key_path.parent.mkdir(parents=True, exist_ok=True)
-    new_db, new_key = Path(f"{db_path}.restoring"), Path(f"{key_path}.restoring")
+    recovery_path = Path(security.recovery_file(key_path))
+    new_db, new_key, new_recovery = (Path(f"{path}.restoring") for path in (db_path, key_path, recovery_path))
     try:
         _write(new_db, database)
-        _write(new_key, key)
+        # Locked to this Windows account. The backup's passphrase becomes the recovery passphrase.
+        _write(new_key, security.lock_key(key))
+        _write(new_recovery, security.seal_recovery(passphrase, key))
         _warn(_check(new_db, key))
         conn = _connect(new_db)
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         conn.close()
         if version > SCHEMA_VERSION:
             raise BackupError("This backup was made by a newer version of MILO. Update MILO first.")
-        return _install(new_db, new_key, db_path, key_path)
+        return _install([(new_db, db_path), (new_key, key_path), (new_recovery, recovery_path)])
+    except security.KeyUnreadable as e:
+        raise BackupError(str(e)) from e
     finally:
         new_db.unlink(missing_ok=True)
         new_key.unlink(missing_ok=True)
+        new_recovery.unlink(missing_ok=True)
 
 
-def _install(new_db: Path, new_key: Path, db_path: Path, key_path: Path) -> Path | None:
+def _install(files: list[tuple[Path, Path]]) -> Path | None:
     """Swap in the new files. The old ones are copied first, so a crash at any point cannot lose them."""
+    db_path = files[0][1]
     wal, shm = Path(f"{db_path}-wal"), Path(f"{db_path}-shm")
-    old = [path for path in (db_path, wal, shm, key_path) if path.exists()]
+    old = [path for path in (wal, shm, *(path for _, path in files)) if path.exists()]
     kept = db_path.parent / f"before-restore-{datetime.now():%Y%m%d-%H%M%S-%f}"
     try:
         if old:
@@ -194,11 +214,11 @@ def _install(new_db: Path, new_key: Path, db_path: Path, key_path: Path) -> Path
         # An old -wal file must never stay beside the restored database.
         wal.unlink(missing_ok=True)
         shm.unlink(missing_ok=True)
-        os.replace(new_db, db_path)
-        os.replace(new_key, key_path)
+        for new, path in files:
+            os.replace(new, path)
     except BaseException as e:  # also Ctrl+C
         try:
-            for new, path in ((new_db, db_path), (new_key, key_path)):
+            for new, path in files:
                 if not new.exists():  # it was already moved into place
                     path.unlink(missing_ok=True)
             for path in old:
@@ -224,6 +244,8 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("create", help="write an encrypted backup").add_argument("folder", type=Path)
     commands.add_parser("restore", help="restore a backup; close MILO first").add_argument("file", type=Path)
+    help_text = "take only the key from a backup and keep the current data; close MILO first"
+    commands.add_parser("restore-key", help=help_text).add_argument("file", type=Path)
     args = parser.parse_args()
     sys.stdout.reconfigure(errors="replace")  # folder names may not fit the console's character set
     places = (ROOT / "data" / "milo.db", ROOT / "assets" / ".vault_key")
@@ -234,9 +256,15 @@ def main() -> int:
                 raise BackupError("The passphrases differ.")
             print(f"Backup written: {create(*places, passphrase, args.folder)}")
             print("Keep the passphrase safe. Without it nobody can open this backup.")
+        elif args.command == "restore-key":
+            restore_key(args.file, passphrase, *places)
+            print("Key restored. This passphrase is now also your recovery passphrase.")
         else:
-            restore(args.file, passphrase, *places)
+            kept = restore(args.file, passphrase, *places)
             print("Restore complete. Start MILO and check your data.")
+            print("This passphrase is now also your recovery passphrase.")
+            if kept:
+                print(f"Then delete {kept}. It can hold readable data and the old vault key.")
     except (BackupError, OSError) as e:
         print(f"ERROR: {e}")
         return 1

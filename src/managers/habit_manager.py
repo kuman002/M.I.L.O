@@ -22,7 +22,7 @@ class HabitManager:
     
     def _invalidate_cache(self):
         """Invalidate habit cache"""
-        self._cache.clear()
+        self._cache = {}  # a new dict: a read still running in another thread keeps the old one
         self._last_cache_update = 0.0
 
     def _normalize_time(self, time_str: str) -> str:
@@ -39,11 +39,12 @@ class HabitManager:
         if now - self._last_cache_update > self._cache_timeout:
             self._invalidate_cache()
         
-        if cache_key not in self._cache:
-            self._cache[cache_key] = query_func(*args, **kwargs)
+        cache = self._cache
+        if cache_key not in cache:
+            cache[cache_key] = query_func(*args, **kwargs)
             self._last_cache_update = now
         
-        return self._cache[cache_key]
+        return cache[cache_key]
     
     def _has_logged_today(self, habit_id: int) -> bool:
         """Check if habit already logged today"""

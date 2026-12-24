@@ -37,7 +37,7 @@ class TestNLPParserModule(unittest.TestCase):
         self.assertEqual(result.get("intent"), "create_task")
         entities = result.get("entities", {})
         self.assertEqual(entities.get("title"), "create ui")
-        self.assertIn("date", entities)
+        self.assertEqual(entities.get("missing_entity"), "meridiem")  # 4 AM or 4 PM is asked, not guessed
 
 
 if __name__ == "__main__":

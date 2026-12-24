@@ -9,7 +9,7 @@ description: Reviews M.I.L.O.'s PyQt5 runtime behaviour - event loop blocking, w
 What runs on which thread, when, and what the user sees. Correctness of stored values belongs to `milo-data-integrity`.
 
 ## Verified context
-- `MainWindow` in `src/gui/main_window.py` builds everything in `__init__`: database, speech, app discovery, Whisper, tabs, timer, then the PIN dialog.
+- `MainWindow` in `src/gui/main_window.py` builds everything in `__init__`: the PIN dialog first, then database, speech, app discovery, Whisper, tabs and timer.
 - `refresh_timer` (30 s) calls `refresh_all`: rebuilds every table and chart, checks reminders, recomputes the dashboard, all on the GUI thread.
 - `_run_assistant_command_async` is the correct worker pattern: a thread runs the command and `VoiceCommandEmitter` signals return the result.
 - Exceptions to it: voice ADD_TASK and ADD_EXPENSE, calibration, enrollment, and `tts.speak(..., wait=True)` in `check_reminders`.
@@ -18,7 +18,7 @@ What runs on which thread, when, and what the user sees. Correctness of stored v
 
 ## Procedure
 1. List each call in the change that can take more than about 50 ms: model, microphone, network, OCR, full finance decrypt, `speak(wait=True)`. It must not run on the GUI thread.
-2. For worker code, confirm it touches no widget and that results return through a signal. Remember it shares the database connection.
+2. For worker code, confirm it touches no widget and that results return through a signal. Each thread has its own database connection; never pass a cursor between threads.
 3. For timer handlers, ask what happens if the timer fires again while a modal dialog is open. `exec_`, `QMessageBox` and `processEvents` all allow it.
 4. For lifecycle, check order at start, on PIN cancel and in `closeEvent` with a worker still running.
 5. For UI, check: failed saves are shown, destructive dialogs default to No and name the item, icon buttons have accessible names, focus is visible, both themes meet 4.5:1 for text and 3:1 for large text and controls.
