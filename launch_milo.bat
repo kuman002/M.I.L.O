@@ -1,28 +1,27 @@
 @echo off
 REM MILO - Managing Information & Lifestyle Optimizer
-REM Launcher script with conda environment activation
+REM Uses .\venv if scripts\setup.ps1 created it, otherwise the conda environment milo_stable
+
+cd /d "%~dp0"
 
 echo ========================================
 echo   MILO - Voice-Controlled Dashboard
 echo ========================================
 echo.
 
-REM Activate conda environment
-call conda activate milo_stable
+if exist "venv\Scripts\python.exe" (
+    "venv\Scripts\python.exe" src\main.py
+    pause
+    exit /b
+)
 
-REM Check if activation was successful
+call conda activate milo_stable
 if errorlevel 1 (
-    echo Error: Could not activate conda environment
-    echo Make sure you have conda installed and 'milo_stable' environment exists
+    echo Error: no .\venv folder and no conda environment 'milo_stable'.
+    echo Run scripts\setup.ps1 first, or see INSTALLATION.md for conda.
     pause
     exit /b 1
 )
 
-echo Starting MILO with GPU-accelerated voice recognition...
-echo.
-
-REM Run the application
 python src\main.py
-
-REM If the app exits, pause to show any error messages
 pause

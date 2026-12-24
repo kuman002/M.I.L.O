@@ -1,10 +1,16 @@
 import os
 import pickle
 from typing import List, Dict, Optional
-from googleapiclient.discovery import build
-from google_auth_oauthlib.flow import InstalledAppFlow
-from google.auth.transport.requests import Request
 import base64
+
+# Optional: without these packages only the Gmail summary is unavailable.
+try:
+    from googleapiclient.discovery import build
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from google.auth.transport.requests import Request
+    GOOGLE_AVAILABLE = True
+except ImportError:
+    GOOGLE_AVAILABLE = False
 
 class GoogleService:
     """Manages Google API integrations (Gmail, Calendar, Drive)"""
@@ -30,6 +36,9 @@ class GoogleService:
 
     def authenticate(self, interactive: bool = False):
         """Handle OAuth2 flow. Requires credentials.json from Google Cloud Console."""
+        if not GOOGLE_AVAILABLE:
+            return False
+
         if self.creds and self.creds.valid:
             self.service = build('gmail', 'v1', credentials=self.creds)
             return True
@@ -65,6 +74,11 @@ class GoogleService:
 
     def get_unread_emails_summary(self, max_count: int = 3) -> Dict:
         """Fetch and briefly summarize unread emails"""
+        if not GOOGLE_AVAILABLE:
+            return {
+                "success": False,
+                "message": "Gmail needs the Google packages. Please run scripts\\setup.ps1 to install them."
+            }
         if not self.authenticate():
             return {
                 "success": False,

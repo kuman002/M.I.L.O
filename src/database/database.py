@@ -10,6 +10,9 @@ from typing import List, Dict, Optional, Tuple
 
 from core.security import DataVault
 
+# Raise this with every change to the tables. scripts/backup.py refuses backups from a newer version.
+SCHEMA_VERSION = 1
+
 
 class Database:
     """Manages all database operations for MILO"""
@@ -76,6 +79,9 @@ class Database:
                 print(f"Migration warning: {e}")
 
         self._encrypt_existing_finances()
+
+        if cursor.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
         self.conn.commit()
 

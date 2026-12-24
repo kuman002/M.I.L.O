@@ -52,28 +52,23 @@ project/
 
 ## Setup
 
-1. Install Python 3.10+.
-2. Install dependencies:
+Requires 64-bit Windows and Python 3.11. In PowerShell, in the project folder:
 
-```bash
-pip install -r requirements.txt
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 ```
 
-3. Run the app:
+Then start MILO:
 
-```bash
-python src/main.py
+```powershell
+.\launch_milo.bat
 ```
 
-Windows launcher (optional):
-
-```bash
-launch_milo.bat
-```
+See [INSTALLATION.md](INSTALLATION.md) for conda, GPU setup, supported systems and troubleshooting.
 
 Notes:
 - `faster-whisper` model files are downloaded on first use.
-- Some features are optional and degrade gracefully when dependencies are missing.
+- Voice, automation, OCR, Gmail and the local LLM are optional. MILO starts without their packages.
 
 ## Usage
 
@@ -117,21 +112,19 @@ Examples:
 
 ## Testing
 
-Run all tests:
-
-```bash
-python -m pytest -q
+```powershell
+venv\Scripts\python -m pip install -r requirements-dev.txt
 ```
 
-If you use conda environment `milo_stable`:
+```powershell
+venv\Scripts\python -m pytest -q
+```
 
-```bash
+With the conda environment `milo_stable`:
+
+```powershell
 conda run -n milo_stable python -m pytest -q
 ```
-
-Additional docs:
-- `TEST_CASES.md` for test case inventory
-- `REVIEW_III_PROJECT_ANALYSIS.md` for review/report content
 
 ## Tech Stack
 - Python, PyQt5
@@ -150,12 +143,12 @@ Additional docs:
 
 1. Voice recognition not responding:
 - Check microphone permissions and default input device.
-- Verify voice dependencies from `requirements.txt` are installed.
+- Run `scripts\check_deps.ps1` to see missing packages.
 
 2. Automation not working:
-- Install optional automation dependencies (`pyautogui`, `pygetwindow`, `easyocr`, `opencv-python`).
+- Run `scripts\check_deps.ps1`, then `scripts\setup.ps1` if packages are missing.
 - Keep target window focused when using typing/click actions.
 
 3. Fresh database reset:
-- Stop app and remove `data/milo.db`.
+- Stop the app and rename the `data` folder. Do not delete it: it is the only copy of your data.
 - Restart app to recreate schema.

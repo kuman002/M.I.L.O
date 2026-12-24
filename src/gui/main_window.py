@@ -1060,8 +1060,8 @@ Time: {reminder.get('datetime', 'Now')}
             QMessageBox.warning(
                 self,
                 "Voice Recognition Not Available",
-                "To enable voice recognition, install openai-whisper:\n\n"
-                "pip install openai-whisper\n\n"
+                "To enable voice recognition, install the missing packages:\n\n"
+                "scripts\\setup.ps1\n\n"
                 "Then restart MILO."
             )
             return

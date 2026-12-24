@@ -1,6 +1,6 @@
 ---
 name: milo-qt-runtime
-description: Reviews M.I.L.O.'s PyQt5 runtime behaviour - event loop blocking, worker threads, signals, the 30-second refresh timer, modal dialogs, shutdown, startup time, theming and accessibility. Use for changes under src/gui, threads or timers, text-to-speech calls from the GUI, or symptoms such as a frozen window, repeated reminder popups, a wrong microphone status, slow start, unreadable light theme or controls the keyboard cannot reach.
+description: Reviews M.I.L.O.'s PyQt5 runtime behaviour - event loop blocking, worker threads, signals, the 30-second refresh timer, modal dialogs, shutdown, startup time, theming and accessibility. Use for changes under src/gui, threads or timers, text-to-speech calls from the GUI, or symptoms such as a frozen window, a window that never appears, repeated reminder popups, a wrong microphone status, slow start, unreadable light theme or controls the keyboard cannot reach.
 ---
 
 # M.I.L.O. Qt runtime and UI
@@ -13,6 +13,7 @@ What runs on which thread, when, and what the user sees. Correctness of stored v
 - `refresh_timer` (30 s) calls `refresh_all`: rebuilds every table and chart, checks reminders, recomputes the dashboard, all on the GUI thread.
 - `_run_assistant_command_async` is the correct worker pattern: a thread runs the command and `VoiceCommandEmitter` signals return the result.
 - Exceptions to it: voice ADD_TASK and ADD_EXPENSE, calibration, enrollment, and `tts.speak(..., wait=True)` in `check_reminders`.
+- PyQt5 is pinned to 5.15.11. Never use 5.15.12: see "PyQt5 versions" in [references/patterns.md](references/patterns.md).
 - `dashboard_tab.py` and `dashboards.py` use inline colours. `src/gui/styles.py` is not imported.
 
 ## Procedure
@@ -33,7 +34,7 @@ What runs on which thread, when, and what the user sees. Correctness of stored v
 - Low: visual inconsistency.
 
 ## Verification
-Use `pytest-qt` with a fake recognizer, speech and database, as in `tests/test_gui_automation_qt.py`. That test still builds a real `Database()`, `TextToSpeech` and app discovery, so run it only in an isolated copy.
+Use `pytest-qt` with a fake recognizer, speech and database, as in `tests/test_gui_automation_qt.py`. That test still builds a real `Database()`, `TextToSpeech` and app discovery, so run it only in an isolated copy. For start and stop, run `python tests/startup_cycle.py`; it uses a temporary folder and no devices.
 
 ## Plugins
 - `ecc:a11y-architect` agent for accessibility; `ecc:windows-desktop-e2e` when end-to-end tests are wanted.

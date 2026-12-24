@@ -1,6 +1,6 @@
 ---
 name: milo-voice-ml
-description: Reviews M.I.L.O.'s speech pipeline and machine learning - Whisper transcription, noise handling, Picovoice Eagle speaker enrollment and verification, text-to-speech, the TF-IDF intent classifier and the RandomForest suggestion engine. Use for changes to src/voice, suggestion_engine.py, EagleSpeakerVerifier, model downloads, thresholds or training data, for enrollment that never finishes, for accuracy claims, or for any plan to make MILO learn from user behaviour.
+description: Reviews M.I.L.O.'s speech pipeline and machine learning - Whisper transcription, noise handling, Picovoice Eagle speaker enrollment and verification, text-to-speech, the TF-IDF intent classifier and the RandomForest suggestion engine. Use for changes to src/voice, suggestion_engine.py, EagleSpeakerVerifier, model downloads, thresholds or training data, for questions such as "is the 0.7 threshold for my voice any good?", for enrollment that never finishes, for accuracy claims, or for any plan to make MILO learn from user behaviour.
 ---
 
 # M.I.L.O. voice and ML
@@ -9,6 +9,7 @@ description: Reviews M.I.L.O.'s speech pipeline and machine learning - Whisper t
 Audio capture through transcript, speaker identity, speech output, and every trained or downloaded model. What a transcript is allowed to do belongs to `milo-command-safety`; GUI threading belongs to `milo-qt-runtime`.
 
 ## Verified context
+- Voice SDK: `pveagle` is pinned to 2.0.1. Version 3.x changed `create_recognizer` and `process`, so speaker checks switched off and accepted everyone. Do not raise the pin without changing `security.py`. See [references/patterns.md](references/patterns.md).
 - `VoiceRecognizer` in `src/voice/voice_recognition_optimized.py`: `_listen_loop` (daemon thread) -> `_verify_speaker` -> `transcribe_audio_memory` -> callback. No wake word is required; every accepted transcript is processed.
 - `EagleSpeakerVerifier` in `src/core/security.py` handles enrollment and scoring.
 - `MiloSuggestionEngine` in `src/managers/suggestion_engine.py` trains on 16 hand-written rows and is presented as "Based on your routine" in `src/gui/main_window.py`.
@@ -40,7 +41,7 @@ Use a fake profiler that counts frames, `VoiceRecognizer.__new__` to skip model 
 
 ## Plugins
 - `ecc:mle-reviewer` agent and `ecc:mle-workflow` for evaluation and release practice.
-- `/insecure-defaults:audit` for the fail-open class; `fp-check:fp-check` for a specific bypass claim.
+- `/insecure-defaults:audit` for the fail-open class; for a specific bypass claim, ask the `ecc:security-reviewer` agent to refute it, or use `fp-check:fp-check` if the session lists it.
 
 ## Output
 Per finding: ID, severity, confidence, `file:line`, scenario -> outcome, measured or inferred, fix, test. For model changes add dataset size and origin, metric, baseline, version.

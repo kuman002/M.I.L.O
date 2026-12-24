@@ -21,6 +21,11 @@ from gui.main_window import MainWindow
 
 def main():
     """Main application entry point"""
+    # Status messages contain emoji; without this, starting with redirected output (cp1252) crashes.
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.reconfigure(errors="replace")
+
     # Enable high DPI scaling
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)

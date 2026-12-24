@@ -10,7 +10,7 @@ Whether stored data is correct, complete and recoverable. Text parsing belongs t
 
 ## Verified context
 - One `sqlite3` connection (`check_same_thread=False`) in `src/database/database.py`, used by the GUI thread and assistant worker threads. No lock, no rollback.
-- `migrate_schema` runs at each start, has no schema version, and rewrites every finance row through `_encrypt_existing_finances`.
+- `migrate_schema` runs at each start, stores `SCHEMA_VERSION` in `user_version`, and rewrites every finance row through `_encrypt_existing_finances`.
 - Finance `transaction_type`, `category`, `amount` and `description` are Fernet ciphertext. SQL filters, sums and indexes on them cannot work; only `date` is queryable.
 - `reminders` is not in `create_tables`. It is created in `src/assistant.py` and `src/gui/reminders_tab.py`.
 - Managers cache for 300 s and must be invalidated after each write. GUI tabs sometimes write through `db` directly.
@@ -22,7 +22,7 @@ Whether stored data is correct, complete and recoverable. Text parsing belongs t
 3. Check multi-statement writes commit or roll back together.
 4. For finance queries, confirm filtering happens after decryption. For money, confirm finite, positive and exact handling.
 5. For dates, label each value UTC or local. `CURRENT_TIMESTAMP` and `date('now')` are UTC; Python `datetime.now()` is local. Text comparison needs one format.
-6. For schema changes, require a version, a backup, a forward step and a tested restore. Test on a synthetic database that has old rows.
+6. For schema changes, raise `SCHEMA_VERSION` and require a backup with `scripts/backup.py`, a forward step and a tested restore. Test on a synthetic database that has old rows.
 7. Compare with [references/patterns.md](references/patterns.md).
 
 ## Security and performance
