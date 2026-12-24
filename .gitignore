@@ -52,7 +52,7 @@ Thumbs.db
 assets/.vault_key*
 assets/.pin_hash*
 assets/.pin_salt*
-assets/.eagle_profile
+assets/.eagle_profile*
 assets/.intruder/
 
 # Voice models (auto-downloaded)

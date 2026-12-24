@@ -119,6 +119,7 @@ class MainWindow(QMainWindow):
         # Initialize optimized voice recognition
         print("[GUI] Initializing Voice Recognition...")
         self.voice_recognizer = VoiceRecognizer(model_size="base")
+        self.voice_recognizer.on_rejected = self.voice_emitter.status_update.emit
         self.is_listening = False
         self._pending_clarification = None
         
@@ -1342,6 +1343,17 @@ Time: {reminder.get('datetime', 'Now')}
 
     def enroll_voice_profile(self):
         """Enroll speaker profile for voice biometrics"""
+        biometrics = getattr(self.voice_recognizer, "voice_biometrics", None)
+        if biometrics and biometrics.has_profile():
+            # Otherwise anyone at the open window could become the accepted speaker.
+            if not self._ask_pin("Change voice profile"):
+                return
+            action = self._ask_profile_action()
+            if action == "remove":
+                self._remove_voice_profile(biometrics)
+            if action != "replace":
+                return
+
         if not self.voice_recognizer or not self.voice_recognizer.is_available():
             QMessageBox.warning(self, "Voice Recognition", "Voice recognition is not available.")
             return
@@ -1428,6 +1440,29 @@ Time: {reminder.get('datetime', 'Now')}
             self.status_label.style().unpolish(self.status_label)
             self.status_label.style().polish(self.status_label)
 
+    def _ask_profile_action(self) -> str | None:
+        box = QMessageBox(self)
+        box.setWindowTitle("Voice Profile")
+        box.setText("A voice profile is saved. MILO accepts voice commands only from that speaker.")
+        box.setInformativeText("If you remove it, MILO accepts voice commands from anyone.")
+        replace = box.addButton("Replace", QMessageBox.AcceptRole)
+        remove = box.addButton("Remove", QMessageBox.DestructiveRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel)
+        box.exec_()
+        return {replace: "replace", remove: "remove"}.get(box.clickedButton())
+
+    def _remove_voice_profile(self, biometrics) -> None:
+        try:
+            biometrics.delete_profile()
+        except OSError as e:
+            QMessageBox.warning(self, "Voice Profile", f"The voice profile could not be removed: {e}")
+            return
+        self.status_label.setText("Voice profile removed")
+        QMessageBox.information(
+            self, "Voice Profile", "The voice profile was removed. MILO now accepts voice commands from anyone."
+        )
+
     def prompt_voice_enrollment_if_needed(self):
         """Ask user to enroll voice profile if biometrics is available and not enrolled yet."""
         try:
@@ -1485,6 +1520,9 @@ Time: {reminder.get('datetime', 'Now')}
                 self.pin_manager.set_pin(pin)
                 return True
 
+        return self._ask_pin("Unlock MILO")
+
+    def _ask_pin(self, title: str) -> bool:
         while True:
             locked = self.pin_manager.seconds_locked()
             if locked:
@@ -1492,7 +1530,7 @@ Time: {reminder.get('datetime', 'Now')}
                 QMessageBox.critical(self, "Access Denied", f"Too many wrong PINs. Try again in {minutes} minutes.")
                 return False
             left = self.pin_manager.attempts_left()
-            pin = self._prompt_pin("Unlock MILO", f"Enter PIN (attempts left: {left}):")
+            pin = self._prompt_pin(title, f"Enter PIN (attempts left: {left}):")
             if pin is None:
                 return False
             if self.pin_manager.verify_pin(pin):

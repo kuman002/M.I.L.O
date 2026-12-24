@@ -142,6 +142,8 @@ class VoiceRecognizer:
             return cls.MODEL_ALIASES[model_size]
         return model_size
 
+    on_rejected: Optional[Callable[[str], None]] = None  # told on the listening thread when a speaker is rejected
+
     def __init__(
         self,
         model_size: str = "small",
@@ -500,11 +502,12 @@ class VoiceRecognizer:
 
                 min_voice_level = max(55.0, float(self.recognizer.energy_threshold) * 0.18)
 
-                while collected < target_samples and attempts < max_attempts:
+                # Until 100 percent, 10 recordings in a row without progress, or max_attempts.
+                while attempts < max_attempts:
                     attempts += 1
                     print(f"[Voice] Enrollment sample {collected + 1}/{target_samples} - please speak...")
                     if progress_callback:
-                        progress_callback(collected + 1, target_samples, best_percent)
+                        progress_callback(collected + 1, max(target_samples, collected + 1), best_percent)
 
                     try:
                         # Use fixed-duration capture to avoid Eagle feedback like AUDIO_TOO_SHORT
@@ -514,7 +517,7 @@ class VoiceRecognizer:
                         continue
 
                     raw_audio = audio_data.get_raw_data(convert_rate=vb.sample_rate, convert_width=2)
-                    if not raw_audio or len(raw_audio) < vb.frame_length * 2 * 8:
+                    if not raw_audio or len(raw_audio) < vb.sample_rate:  # half a second
                         last_feedback = "AUDIO_TOO_SHORT"
                         invalid_streak += 1
                         invalid_total += 1
@@ -561,7 +564,7 @@ class VoiceRecognizer:
 
                     normalized_feedback = str(feedback or "").upper()
                     current_percent = float(percent)
-                    if ("TOO_SHORT" in normalized_feedback or "NO_VOICE" in normalized_feedback) and current_percent <= best_percent:
+                    if current_percent < 100 and current_percent <= best_percent:
                         invalid_streak += 1
                         invalid_total += 1
                         print(f"[Voice] Enrollment feedback: {normalized_feedback} (retry)")
@@ -578,13 +581,10 @@ class VoiceRecognizer:
                     collected   += 1
 
                     if progress_callback:
-                        progress_callback(collected, target_samples, best_percent)
+                        progress_callback(collected, max(target_samples, collected), best_percent)
 
                     if percent >= 100:
                         return True, "Voice profile enrolled successfully."
-
-            if vb.has_profile():
-                return True, "Voice profile enrolled successfully."
 
             hint = f" Last feedback: {last_feedback}." if last_feedback else ""
             return False, (
@@ -602,14 +602,22 @@ class VoiceRecognizer:
 
     def _verify_speaker(self, audio_data: sr.AudioData) -> bool:
         vb = self.voice_biometrics
-        if not vb or not vb.is_available() or not vb.has_profile():
+        if not vb or not vb.has_profile():
             return True
+        score = None
         try:
             raw = audio_data.get_raw_data(convert_rate=vb.sample_rate, convert_width=2)
             score = vb.verify_audio_bytes(raw)
-            return True if score is None else score >= vb.threshold
-        except Exception:
-            return True
+            if score is not None and score >= vb.threshold:
+                return True
+        except Exception as e:
+            print(f"[Voice] Speaker check failed: {e}")
+        # A saved profile means only that speaker, so every failure is a rejection.
+        print(f"[Voice] Speaker rejected. Score: {score}, needed: {vb.threshold}")
+        if self.on_rejected:
+            reason = "Voice not recognized" if vb.is_available() else "Voice check unavailable"
+            self.on_rejected(f"🚫 {reason}. If this is you, use Enroll Voice to replace or remove the profile.")
+        return False
 
     # ------------------------------------------------------------------
     # Periodic recalibration

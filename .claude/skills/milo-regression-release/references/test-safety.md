@@ -15,7 +15,8 @@
 | `test_saving.py` | yes | temporary databases; amounts, rollback, 240 parallel saves |
 | `test_unlock_and_privacy.py` | yes | real PIN check with temporary PIN files and scripted answers; webcam, speech and microphone are fakes; searches the database files for readable finance data |
 | `test_vault_key.py` | yes | generated keys in temporary folders, real Windows DPAPI; another Windows account is simulated; speech, voice and webcam are fakes |
-| `test_open_findings.py` | yes | strict xfail: one test per unfixed High finding, plus the `test_dat01_*` form tests; builds the real window with a temporary folder |
+| `test_open_findings.py` | yes | one test per High finding, all fixed since phase A6; mark new ones as strict xfail with `@finding`; also the `test_dat01_*` form tests; builds the real window with a temporary folder |
+| `test_voice_profile.py` | yes | fake voice SDK and microphone, constant values as voices; checks the logic, not the accuracy |
 | `test_commands.py` | yes | golden phrases, questions and answers, delete confirmation; apps, desktop control and Google are mocks. Stand-ins for `MainWindow` methods must be module functions, because a start-up timer calls them after the test |
 | `startup_cycle.py` | yes | run as a script; temporary folder and key, no devices or network |
 | `test_voice_kaggle_accuracy.py` | no | downloads a dataset and a model |

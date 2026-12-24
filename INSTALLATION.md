@@ -144,7 +144,7 @@ Commit both files together and run the tests.
 | Package | Version | Reason |
 |---|---|---|
 | PyQt5 | 5.15.11, not 5.15.12 | 5.15.12 crashes at startup in Qt5Core, depending on the length of the install path. 5.15.11 did not crash at any tested length. |
-| pveagle | 2.0.1, not 3.x | 3.x changed `create_recognizer` and `process`. MILO then disables speaker checks without a message. |
+| pveagle | 2.0.1, not 3.x | 3.x changed `create_recognizer` and `process`. With 3.x, MILO rejects every voice once a voice profile exists. |
 | opencv-python-headless | instead of opencv-python | easyocr installs the headless package anyway, and both write the same `cv2` folder. MILO opens no OpenCV windows. |
 | langchain-community | 0.4.2 | Upstream repository is archived. Used only as a fallback for Ollama. |
 | pillow | 13.0.0 (indirect) | CVE-2026-137940 has no fix yet. It needs a crafted image and image maths that MILO does not use. |
@@ -167,6 +167,10 @@ Commit both files together and run the tests.
 
 **Voice recognition does not work.** Check the microphone permission in Windows. The first use needs internet access to download the model to `assets\milo_brain\`.
 
-**Speaker enrollment does not finish.** This is a known defect. Skip enrollment for now.
+**Voice profile.** Enroll Voice needs a Picovoice access key (`PICOVOICE_ACCESS_KEY` in `.env`). Without a saved profile, MILO accepts voice commands from anyone. With one, it accepts only that speaker, and it rejects every voice if the check cannot run.
+
+- Enrollment records 4-second samples until the profile is complete. It stops after 10 samples in a row without progress and keeps the old profile.
+- If MILO rejects your own voice, select Enroll Voice, enter your PIN, and choose Replace or Remove. The console shows the score of each rejected command and the score it needs.
+- The check compares voices. It cannot detect a recording of your voice, and it scores a phrase as a whole, so someone who speaks right after you, without a pause, can be accepted with you.
 
 **Database errors.** Close MILO and rename the `data` folder to start with an empty database. Do not delete it: it holds your only copy of your tasks, finances and reminders. Keep `assets\.vault_key` too, because finances cannot be read without it.

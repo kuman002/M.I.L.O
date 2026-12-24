@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import os
+import threading
 import time
 from array import array
 from abc import ABC, abstractmethod
@@ -313,6 +314,9 @@ class BaseSpeakerVerifier(ABC):
 
 
 class EagleSpeakerVerifier(BaseSpeakerVerifier):
+    # The listening thread may be scoring while the window replaces or removes the profile.
+    _lock = threading.RLock()
+
     def __init__(self, profile_path: str = None, access_key: str = None, threshold: float = 0.7):
         super().__init__(threshold=threshold)
         base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -338,43 +342,11 @@ class EagleSpeakerVerifier(BaseSpeakerVerifier):
 
         try:
             self._pveagle = pveagle
-            profile = self._load_profile()
-            # Backward + forward compatibility with different pveagle versions
-            if hasattr(pveagle, "create_recognizer"):
-                speaker_profile = None
-                if profile:
-                    try:
-                        speaker_profile = pveagle.EagleProfile.from_bytes(profile)
-                    except Exception:
-                        speaker_profile = None
-
-                if speaker_profile is not None:
-                    self._eagle = pveagle.create_recognizer(
-                        access_key=self._access_key,
-                        speaker_profiles=[speaker_profile],
-                    )
-                else:
-                    self._eagle = None
-
-                self._profiler = pveagle.create_profiler(access_key=self._access_key)
-            else:
-                # Older API
-                self._eagle = pveagle.create(access_key=self._access_key, speaker_profile=profile)
-                self._profiler = pveagle.EagleProfiler(access_key=self._access_key)
-
-            if self._eagle is not None:
-                self.sample_rate = self._eagle.sample_rate
-                self.frame_length = self._eagle.frame_length
-            else:
-                self.sample_rate = getattr(self._profiler, "sample_rate", 16000)
-                self.frame_length = getattr(self._profiler, "frame_length", 512)
+            self._profiler = pveagle.create_profiler(access_key=self._access_key)
+            self.sample_rate = self._profiler.sample_rate
         except Exception as e:
             self._init_error = f"Failed to initialize Picovoice Eagle: {e}"
-            self._pveagle = None
-            self._eagle = None
             self._profiler = None
-            self.sample_rate = None
-            self.frame_length = None
 
     def _resolve_access_key(self) -> str:
         key_candidates = [
@@ -389,7 +361,7 @@ class EagleSpeakerVerifier(BaseSpeakerVerifier):
         return ""
 
     def is_available(self) -> bool:
-        return self._profiler is not None and self.sample_rate is not None and self.frame_length is not None
+        return self._profiler is not None
 
     def get_unavailable_reason(self) -> str:
         return self._init_error or "Voice biometrics is unavailable."
@@ -406,98 +378,52 @@ class EagleSpeakerVerifier(BaseSpeakerVerifier):
     def has_profile(self) -> bool:
         return os.path.exists(self.profile_path)
 
+    def _open_recognizer(self, profile_bytes: bytes):
+        profile = self._pveagle.EagleProfile.from_bytes(profile_bytes)
+        return self._pveagle.create_recognizer(access_key=self._access_key, speaker_profiles=[profile])
+
+    def _use_recognizer(self, eagle) -> None:
+        old, self._eagle = self._eagle, eagle
+        if old is not None:
+            old.delete()
+
+    def delete_profile(self) -> None:
+        """Every voice is accepted again afterwards. Raises OSError if the file cannot be removed."""
+        with self._lock:
+            if self.has_profile():
+                os.remove(self.profile_path)
+            self._use_recognizer(None)
+
     def verify_audio_bytes(self, pcm_bytes: bytes) -> float:
-        if not self.is_available() or not self.has_profile() or not pcm_bytes:
-            return None
-
-        if self._eagle is None:
-            # lazily create recognizer from saved profile if profiler exists
-            try:
-                profile_bytes = self._load_profile()
-                if not profile_bytes:
-                    return None
-                if hasattr(self._pveagle, "create_recognizer"):
-                    profile_obj = self._pveagle.EagleProfile.from_bytes(profile_bytes)
-                    self._eagle = self._pveagle.create_recognizer(
-                        access_key=self._access_key,
-                        speaker_profiles=[profile_obj],
-                    )
-                    self.sample_rate = self._eagle.sample_rate
-                    self.frame_length = self._eagle.frame_length
-                else:
-                    self._eagle = self._pveagle.create(access_key=self._access_key, speaker_profile=profile_bytes)
-                    self.sample_rate = self._eagle.sample_rate
-                    self.frame_length = self._eagle.frame_length
-            except Exception:
+        """Average score from 0 to 1, or None if there is nothing to score. Raises if the profile cannot be used."""
+        with self._lock:
+            if not self.is_available() or not self.has_profile() or not pcm_bytes:
                 return None
-
-        scores = []
-        for frame in self._iter_frames(pcm_bytes):
-            out = self._eagle.process(frame)
-            if isinstance(out, (list, tuple)):
-                if out:
-                    scores.append(float(out[0]))
-            else:
-                scores.append(float(out))
-
-        if not scores:
-            return None
-
-        return sum(scores) / len(scores)
+            if self._eagle is None:
+                self._eagle = self._open_recognizer(self._load_profile())
+                self.frame_length = self._eagle.frame_length
+            self._eagle.reset()  # otherwise the score of the previous speaker carries over
+            scores = [float(self._eagle.process(frame)[0]) for frame in self._iter_frames(pcm_bytes)]
+            return sum(scores) / len(scores) if scores else None
 
     def enroll_audio_bytes(self, pcm_bytes: bytes, include_feedback: bool = False):
+        """Add one recording. At 100 percent the new profile replaces the old one."""
         if not self.is_available() or not pcm_bytes:
             return (None, "") if include_feedback else None
 
-        percent = 0.0
-        last_feedback = ""
-        for frame in self._iter_frames(pcm_bytes):
-            enroll_result = self._profiler.enroll(frame)
-            if isinstance(enroll_result, tuple):
-                percent = float(enroll_result[0])
-                if len(enroll_result) > 1 and enroll_result[1] is not None:
-                    feedback_obj = enroll_result[1]
-                    last_feedback = getattr(feedback_obj, "name", str(feedback_obj))
-            else:
-                percent = float(enroll_result)
-
-            # Different Eagle versions can report progress in either 0..1 or 0..100.
-            if 0.0 <= percent <= 1.0:
-                percent *= 100.0
-
-            if percent < 0.0:
-                percent = 0.0
-            elif percent > 100.0:
-                percent = 100.0
-
-            if percent >= 100:
-                profile = self._profiler.export()
-                if hasattr(profile, "to_bytes"):
-                    profile_bytes = profile.to_bytes()
-                else:
-                    profile_bytes = profile
-
+        samples = array("h")
+        samples.frombytes(pcm_bytes)
+        # The whole recording at once: the SDK refuses anything shorter than min_enroll_samples.
+        percent, feedback = self._profiler.enroll(samples)
+        if percent >= 100:
+            profile_bytes = self._profiler.export().to_bytes()
+            with self._lock:
+                eagle = self._open_recognizer(profile_bytes)  # if this fails, the old profile stays
                 os.makedirs(os.path.dirname(self.profile_path), exist_ok=True)
-                with open(self.profile_path, "wb") as f:
-                    f.write(profile_bytes)
-
-                if self._eagle is not None and hasattr(self._eagle, "delete"):
-                    self._eagle.delete()
-
-                if hasattr(self._pveagle, "create_recognizer"):
-                    profile_obj = self._pveagle.EagleProfile.from_bytes(profile_bytes)
-                    self._eagle = self._pveagle.create_recognizer(
-                        access_key=self._access_key,
-                        speaker_profiles=[profile_obj],
-                    )
-                else:
-                    self._eagle = self._pveagle.create(access_key=self._access_key, speaker_profile=profile_bytes)
-
-                self.sample_rate = self._eagle.sample_rate
-                self.frame_length = self._eagle.frame_length
-                return (percent, last_feedback) if include_feedback else percent
-
-            return (percent, last_feedback) if include_feedback else percent
+                _replace_file(self.profile_path, profile_bytes)
+                self._use_recognizer(eagle)
+                self.frame_length = eagle.frame_length
+        return (percent, getattr(feedback, "name", str(feedback))) if include_feedback else percent
 
     def _iter_frames(self, pcm_bytes: bytes):
         samples = array("h")

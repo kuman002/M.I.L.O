@@ -1,7 +1,7 @@
-"""One or more tests for each High audit finding that is not fixed yet.
+"""One or more tests for each High audit finding. All are fixed since phase A6.
 
-Each test states the correct behaviour and is expected to fail. When a finding is fixed, its test
-passes, strict xfail reports that as a failure, and the finding's marker must be removed.
+Mark the test of a new, unfixed finding with @finding(name, phase). It then states
+the correct behaviour and is expected to fail. When the finding is fixed, its test passes, strict xfail reports that as a failure, and the finding's marker must be removed.
 The test stays as a normal test.
 Only AssertionError counts as the expected failure, so a broken test cannot hide here.
 
@@ -118,7 +118,6 @@ def test_cmd06_llm_reply_cannot_open_a_file_the_user_did_not_name(assistant):
 # Voice
 
 
-@finding("VOI-01", "A6")
 def test_voi01_enrollment_uses_the_whole_recording(monkeypatch):
     verifier = security.EagleSpeakerVerifier.__new__(security.EagleSpeakerVerifier)
     verifier.sample_rate, verifier.frame_length = 16000, 512
@@ -129,7 +128,6 @@ def test_voi01_enrollment_uses_the_whole_recording(monkeypatch):
     assert sum(seen) == 512 * 20
 
 
-@finding("VOI-02", "A6")
 @pytest.mark.parametrize("problem", ["unavailable", "no score", "error"])
 def test_voi02_failed_speaker_check_rejects_when_a_profile_exists(problem):
     from voice.voice_recognition_optimized import VoiceRecognizer

@@ -11,7 +11,7 @@
 | Vault key from the environment | `VAULT_MASTER_KEY` or `.env` | none | set by the user |
 | Recovery copy of the vault key | `assets/.vault_key_recovery` | scrypt and Fernet, passphrase of 12 or more characters | replaced by a restore |
 | PIN hash, salt, wrong-PIN count and lock time | `assets/.pin_hash`, `assets/.pin_salt` | PBKDF2; a short PIN can be guessed offline, and it does not open the key | until deleted; a new PIN then needs the recovery passphrase |
-| Voice profile | `assets/.eagle_profile` | none | no deletion control in the UI |
+| Voice profile | `assets/.eagle_profile` | none | until removed with Enroll Voice, which needs the PIN |
 | Webcam photos after 3 wrong PINs | `assets/.intruder/` | none | unlimited, no notice |
 | Gmail token | `data/token.pickle` | none | until revoked |
 | Transcripts, typed text, command results | console output | none | depends on the terminal |
