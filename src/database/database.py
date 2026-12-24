@@ -10,16 +10,40 @@ import threading
 from datetime import datetime
 from typing import List, Dict, Optional, Tuple
 
-from core.security import DataVault
+from cryptography.fernet import Fernet, InvalidToken
+
+from core.security import DataVault, KeyUnreadable
 
 # Raise this with every change to the tables. scripts/backup.py refuses backups from a newer version.
 SCHEMA_VERSION = 2
+DB_PATH = "data/milo.db"
+
+
+def key_fits(key: bytes, db_path: str = DB_PATH) -> bool:
+    """False if there are encrypted finance records and the key opens none of them."""
+    if not os.path.exists(db_path):
+        return True
+    vault, found = Fernet(key), False
+    conn = sqlite3.connect(db_path)
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'finances'").fetchone():
+            return True
+        for (amount,) in conn.execute("SELECT amount FROM finances WHERE amount LIKE 'gAAAA%'"):
+            found = True
+            try:
+                vault.decrypt(amount.encode())
+                return True
+            except InvalidToken:
+                pass
+        return not found
+    finally:
+        conn.close()
 
 
 class Database:
     """Manages all database operations for MILO"""
     
-    def __init__(self, db_path: str = "data/milo.db"):
+    def __init__(self, db_path: str = DB_PATH):
         """Initialize database connection and create tables"""
         # Create data directory if it doesn't exist
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
@@ -29,6 +53,8 @@ class Database:
         self._is_closed = False
         
         self.vault = DataVault()
+        if not key_fits(self.vault.key, db_path):  # saving with it would mix two keys
+            raise KeyUnreadable("The vault key does not open the finance records in this database.")
 
         self.create_tables()
         self.migrate_schema()

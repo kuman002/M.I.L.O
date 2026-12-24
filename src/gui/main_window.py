@@ -2,6 +2,7 @@
 Clean MILO Main Window
 Modularized interface
 """
+import math
 import sys
 import os
 import warnings
@@ -13,6 +14,7 @@ import time
 warnings.filterwarnings('ignore', category=UserWarning, module='matplotlib')
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='matplotlib')
 
+from cryptography.fernet import Fernet
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QLineEdit, QTextEdit, QTabWidget,
@@ -35,11 +37,12 @@ class VoiceCommandEmitter(QObject):
     assistant_error = pyqtSignal(str, str, str)
 
 
-from database.database import Database
+from database.database import DB_PATH, Database, key_fits
 from assistant import MILOAssistant
 from nlp.command_values import meridiem_answer, strip_lead, time_answer
 from voice.voice_recognition_optimized import VoiceRecognizer
 from voice.text_to_speech import TextToSpeech
+from core import security
 from core.security import PinManager, capture_intruder
 
 from gui.dashboard_tab import DashboardTab
@@ -1454,8 +1457,15 @@ Time: {reminder.get('datetime', 'Now')}
             print(f"[GUI] Voice enrollment prompt skipped: {e}")
 
     def _ensure_pin(self) -> bool:
-        """Prompt for PIN and trigger intruder capture on repeated failure"""
+        """Ask for the PIN, then make sure the vault key can be opened. Nothing is loaded if this returns False."""
+        return self._check_pin() and self._ensure_key()
+
+    def _check_pin(self) -> bool:
         if not self.pin_manager.has_pin():
+            # Without this, deleting the PIN file would let anyone choose a new PIN.
+            used_before = (DB_PATH, security.KEY_FILE, security.recovery_file())
+            if any(map(os.path.exists, used_before)) and not self._recover():
+                return False
             QMessageBox.information(self, "Set PIN", "Create a new PIN to secure MILO.")
             while True:
                 pin = self._prompt_pin("Set PIN", "Enter a new PIN (4-10 digits):")
@@ -1475,16 +1485,114 @@ Time: {reminder.get('datetime', 'Now')}
                 self.pin_manager.set_pin(pin)
                 return True
 
-        for attempt in range(1, 4):
-            pin = self._prompt_pin("Unlock MILO", f"Enter PIN (attempt {attempt} of 3):")
+        while True:
+            locked = self.pin_manager.seconds_locked()
+            if locked:
+                minutes = math.ceil(locked / 60)
+                QMessageBox.critical(self, "Access Denied", f"Too many wrong PINs. Try again in {minutes} minutes.")
+                return False
+            left = self.pin_manager.attempts_left()
+            pin = self._prompt_pin("Unlock MILO", f"Enter PIN (attempts left: {left}):")
             if pin is None:
                 return False
             if self.pin_manager.verify_pin(pin):
                 return True
+            if self.pin_manager.seconds_locked():
+                capture_intruder()
 
-        capture_intruder()
-        QMessageBox.critical(self, "Access Denied", "Too many failed attempts.")
-        return False
+    def _current_key(self) -> bytes | None:
+        """The vault key, or None if it is missing, cannot be opened or does not fit the data."""
+        try:
+            key = security.load_key()
+            return key if key_fits(key) else None
+        except (security.KeyUnreadable, ValueError):
+            return None
+
+    def _ensure_key(self) -> bool:
+        """Lock the key to this Windows account, but only after a recovery copy exists."""
+        from_environment = bool(security.environment_key())
+        key = self._current_key()
+        new = key is None
+        if new:
+            key = Fernet.generate_key()
+            if from_environment or os.path.exists(security.recovery_file()) or not key_fits(key):
+                return self._recover()
+            os.makedirs(os.path.dirname(security.KEY_FILE), exist_ok=True)
+
+        problem = ""
+        try:
+            if not security.recovery_matches(key):
+                passphrase = self._new_passphrase()
+                if passphrase is None:
+                    problem = "No recovery passphrase was set."
+                else:
+                    security.write_recovery(passphrase, key)
+            # A readable file left beside VAULT_MASTER_KEY is locked too, unless it holds another key.
+            has_file = os.path.exists(security.KEY_FILE)
+            readable = has_file and not security.key_is_locked() and security.read_key_file(security.KEY_FILE) == key
+            if not problem and (new or readable):
+                security.write_key(key)
+        except (OSError, security.KeyUnreadable) as e:
+            problem = str(e)
+        if problem:
+            if new:
+                security.write_readable_key(key)
+            QMessageBox.warning(
+                self, "Not protected",
+                f"{problem}\n\nYour data is not protected yet: anyone who copies the MILO folder can read your "
+                "finances. MILO asks again at the next start.",
+            )
+        return True
+
+    def _new_passphrase(self) -> str | None:
+        while True:
+            passphrase = self._prompt_pin(
+                "Protect MILO",
+                "MILO will lock your finances to this Windows account.\n"
+                "Choose a recovery passphrase for a new computer or a forgotten PIN.\n"
+                "Write it down: nobody can reset it.\n\n"
+                f"Recovery passphrase (at least {security.MIN_PASSPHRASE} characters):",
+            )
+            if passphrase is None:
+                return None
+            if len(passphrase) < security.MIN_PASSPHRASE:
+                QMessageBox.warning(self, "Too short", f"Use at least {security.MIN_PASSPHRASE} characters.")
+                continue
+            repeated = self._prompt_pin("Protect MILO", "Repeat the recovery passphrase:")
+            if repeated is None:
+                return None
+            if repeated == passphrase:
+                return passphrase
+            QMessageBox.warning(self, "Passphrases differ", "The passphrases do not match. Try again.")
+
+    def _recover(self) -> bool:
+        """Ask for the recovery passphrase. If needed, lock the recovered key to this Windows account."""
+        current = self._current_key()
+        if current is None and security.environment_key():
+            QMessageBox.critical(
+                self, "Wrong key", "VAULT_MASTER_KEY does not open your finance records. Correct or remove it."
+            )
+            return False
+        if not os.path.exists(security.recovery_file()):
+            QMessageBox.critical(
+                self, "Recovery needed",
+                "The PIN or the vault key is missing or cannot be opened, and there is no recovery copy.\n"
+                "Restore a backup. INSTALLATION.md explains how.",
+            )
+            return False
+        while True:
+            passphrase = self._prompt_pin("Recover MILO", "Enter your recovery passphrase:")
+            if passphrase is None:
+                return False
+            try:
+                key = security.read_recovery(passphrase)
+                if key != current:
+                    if current is not None or not key_fits(key):
+                        raise security.KeyUnreadable("This recovery copy belongs to other data.")
+                    security.write_key(key)
+                return True
+            except (OSError, security.KeyUnreadable) as e:
+                QMessageBox.warning(self, "Recovery failed", str(e))
 
     def _prompt_pin(self, title: str, label: str) -> str:
         pin, ok = QInputDialog.getText(self, title, label, QLineEdit.Password)

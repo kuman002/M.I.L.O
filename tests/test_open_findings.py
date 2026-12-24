@@ -148,7 +148,6 @@ def test_voi02_failed_speaker_check_rejects_when_a_profile_exists(problem):
 # Security
 
 
-@finding("SEC-02", "A5")
 def test_sec02_the_key_file_alone_does_not_decrypt(monkeypatch, tmp_path):
     monkeypatch.delenv("VAULT_MASTER_KEY")
     key_file = tmp_path / "assets" / ".vault_key"

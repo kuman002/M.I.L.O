@@ -39,7 +39,7 @@ def no_real_key(monkeypatch, tmp_path):
     monkeypatch.delenv("VAULT_MASTER_KEY", raising=False)
     monkeypatch.setattr(security, "_load_env_file", lambda base_dir: None)
     monkeypatch.setattr(backup, "ROOT", tmp_path / "no-env-file-here")
-    monkeypatch.setattr(backup, "SCRYPT_N", 2**10)  # fast key derivation for tests
+    monkeypatch.setattr(security, "SCRYPT_N", 2**10)  # fast key derivation for tests
 
 
 @pytest.fixture
@@ -85,7 +85,7 @@ def test_backup_while_milo_is_open_has_the_latest_rows(old, tmp_path, monkeypatc
 
 def test_backup_file_reveals_nothing(old, tmp_path):
     content = make(old, tmp_path / "usb").read_bytes()
-    for secret in (old.key_path.read_bytes(), b"first title", b"SQLite format", b"milo.db"):
+    for secret in (security.read_key_file(old.key_path), b"first title", b"SQLite format", b"milo.db"):
         assert secret not in content
 
 
@@ -135,12 +135,13 @@ def test_leftover_wal_is_kept_and_not_applied_to_the_restored_database(old, cras
     for path in kept.glob("milo.db*"):
         path.rename(crashed.db_path.with_name(path.name))
     (kept / ".vault_key").replace(crashed.key_path)
+    Path(security.recovery_file(crashed.key_path)).unlink()
     db = crashed.open(monkeypatch)
     assert db.get_balance() == 7.0
     db.close()
 
 
-@pytest.mark.parametrize("step", ["milo.db.restoring", ".vault_key.restoring"])
+@pytest.mark.parametrize("step", ["milo.db.restoring", ".vault_key.restoring", ".vault_key_recovery.restoring"])
 def test_old_files_are_safe_before_any_change_and_ctrl_c_is_undone(old, crashed, tmp_path, monkeypatch, step):
     saved = make(old, tmp_path / "usb")
     before = crashed.files()
@@ -232,6 +233,8 @@ def test_restore_refuses_while_milo_is_open(old, tmp_path, monkeypatch):
         (".vault_key.restoring", False),
         ("milo.db.restoring", True),
         (".vault_key.restoring", True),
+        (".vault_key_recovery.restoring", False),
+        (".vault_key_recovery.restoring", True),
     ],
 )
 def test_failed_restore_puts_everything_back(old, tmp_path, monkeypatch, step, empty):
@@ -272,7 +275,7 @@ def test_command_line_round_trip(old, tmp_path, monkeypatch, capsys):
     assert run(tmp_path / "new", "restore", saved, answers=["wrong passphrase"]) == 1
     assert "ERROR: Wrong passphrase" in capsys.readouterr().out
     assert run(tmp_path / "new", "restore", saved, answers=[PASSPHRASE]) == 0
-    assert new.key_path.read_bytes() == old.key_path.read_bytes()
+    assert security.read_key_file(new.key_path) == security.read_key_file(old.key_path)
 
 
 def test_environment_key_that_does_not_match_is_refused(old, tmp_path, monkeypatch):
@@ -295,7 +298,7 @@ def test_backup_uses_the_environment_key(tmp_path, monkeypatch):
     monkeypatch.delenv("VAULT_MASTER_KEY")
     new = Place(tmp_path / "new")
     backup.restore(saved, PASSPHRASE, new.db_path, new.key_path)
-    assert new.key_path.read_bytes() == key
+    assert security.read_key_file(new.key_path) == key
 
 
 def test_backup_with_the_wrong_key_warns(old, tmp_path, capsys):

@@ -136,8 +136,8 @@ conda run -n milo_stable python -m pytest -q
 ## Privacy & Security
 - Local-first architecture: app data stays on device (`data/milo.db`).
 - No required cloud backend for core assistant behavior.
-- Finance records are encrypted through vault integration.
-- PIN and optional voice profile enrollment are supported.
+- Finance records are encrypted. The key is locked to your Windows account, with a recovery passphrase for a new computer. Tasks, habits and reminders are not encrypted.
+- A PIN is required at start. Voice profile enrollment is optional.
 
 ## Troubleshooting
 

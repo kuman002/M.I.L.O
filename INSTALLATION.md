@@ -70,15 +70,34 @@ Restore it, on this or another computer. Close MILO first:
 .\venv\Scripts\python.exe scripts\backup.py restore E:\milo-backups\<file>.milobackup
 ```
 
+If the current data is fine and only the key is lost, take only the key from the backup. Close MILO first:
+
+```powershell
+.\venv\Scripts\python.exe scripts\backup.py restore-key E:\milo-backups\<file>.milobackup
+```
+
 With conda, activate `milo_stable` and use `python` instead of `.\venv\Scripts\python.exe`.
 
 - The file is encrypted with a passphrase of at least 12 characters. If you lose the passphrase, nobody can open the backup.
-- It contains the database (tasks, finances, habits, reminders, activity) and the key that decrypts the finances. It does not contain the PIN, voice profile, Google login, webcam photos or `.env`. On a new computer, MILO asks for a new PIN.
-- Restore first checks the backup. It then copies the current database and key to `data\before-restore-<date>` before it replaces them. That folder is not encrypted, so delete it when you no longer need it.
-- To undo a restore, close MILO and delete `milo.db`, `milo.db-wal` and `milo.db-shm` in `data`. Then move every `milo.db*` file from the `before-restore` folder to `data`, and `.vault_key` to `assets`.
+- It contains the database (tasks, finances, habits, reminders, activity) and the key that decrypts the finances. It does not contain the PIN, voice profile, Google login, webcam photos or `.env`. On a new computer, MILO asks for this passphrase and then for a new PIN. After a restore, the passphrase of the backup is also your recovery passphrase.
+- Restore first checks the backup. It then copies the current database, key and recovery copy to `data\before-restore-<date>` before it replaces them. That folder is not encrypted, so delete it when you no longer need it.
+- To undo a restore, close MILO and delete `milo.db`, `milo.db-wal` and `milo.db-shm` in `data`. Then move every `milo.db*` file from the `before-restore` folder to `data`, delete `.vault_key` and `.vault_key_recovery` in `assets`, and move the ones from that folder to `assets`.
 - If a restore is interrupted, for example by a power cut, run it again before you start MILO.
 - If `VAULT_MASTER_KEY` is set to a different key, restore stops and says so.
 - There are no automatic backups.
+
+## Vault key, PIN and recovery passphrase
+
+The vault key in `assets\.vault_key` decrypts your finances. MILO locks it to your Windows account, so nobody can read the finances in a copied folder. Tasks, habits and reminders are not encrypted.
+
+- MILO asks once for a recovery passphrase of at least 12 characters and stores a second copy of the key, encrypted with it, in `assets\.vault_key_recovery`. If you cancel, the key stays readable and MILO asks again at the next start.
+- On another Windows account or computer, copy the whole folder, start MILO, and enter the PIN and then the recovery passphrase.
+- Forgotten PIN: close MILO, delete `assets\.pin_hash`, start MILO and enter the recovery passphrase. Then choose a new PIN.
+- Every third wrong PIN in a row locks MILO: 5 minutes, then 10, 20 and so on, up to a day. Restarting does not reset this.
+- An administrator reset of your Windows password can make the locked key unreadable. MILO then asks for the recovery passphrase.
+- If MILO asks for recovery but there is no recovery copy or you lost its passphrase, and you still use the same Windows account, run `backup.py create` and then `restore` with that file. Its passphrase becomes your recovery passphrase. Anyone who can use your Windows account can do the same, so lock Windows when you leave.
+- On another Windows account without the recovery passphrase, restore a backup. Without either, the finances cannot be recovered.
+- A key in `VAULT_MASTER_KEY` or `.env` is not locked. Do not keep `.env` in a folder you copy or share.
 
 ## CPU and GPU
 

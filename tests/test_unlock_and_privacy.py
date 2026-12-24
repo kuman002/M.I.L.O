@@ -31,6 +31,9 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)  # data/ is relative to the working directory
     monkeypatch.setattr(security, "_load_env_file", lambda base_dir: None)
     monkeypatch.setenv("VAULT_MASTER_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(security, "KEY_FILE", str(tmp_path / "assets" / ".vault_key"))
+    monkeypatch.setattr(security, "SCRYPT_N", 2**10)  # fast key derivation for tests
+    (tmp_path / "assets").mkdir()
     monkeypatch.setattr(NLPParser, "_init_llm", lambda self: setattr(self, "llm", None))
 
 
@@ -57,6 +60,7 @@ def start(qtbot, monkeypatch, tmp_path):
     def open_window(answers, saved_pin="2468"):
         if saved_pin:
             pins.set_pin(saved_pin)
+            security.write_recovery("a synthetic passphrase", security.load_key())
         answers = iter(answers)
 
         def ask(*args, **kwargs):
@@ -83,7 +87,7 @@ def test_data_is_loaded_only_after_the_right_pin(start, answers):
 
 
 def test_first_start_sets_a_pin_before_loading(start):
-    opened, loaded, _ = start(["12", "1357", "9999", "1357", "1357"], saved_pin=None)
+    opened, loaded, _ = start(["12", "1357", "9999", "1357", "1357", None], saved_pin=None)
     assert opened.authenticated and "Database" in loaded
     assert opened.pin_manager.verify_pin("1357")
 
